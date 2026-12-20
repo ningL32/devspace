@@ -119,6 +119,19 @@ async function giteaJson<T>(baseUrl: string, apiPath: string): Promise<T> {
   return (await response.json()) as T;
 }
 
+async function giteaWrite<T>(baseUrl: string, apiPath: string, payload: unknown): Promise<T> {
+  const response = await fetch(`${baseUrl}/api/v1${apiPath}`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json", ...authHeaders(baseUrl) },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 300);
+    throw new Error(`Gitea API ${apiPath} failed: HTTP ${response.status}${detail ? ` — ${detail}` : ""}`);
+  }
+  return (await response.json()) as T;
+}
+
 async function giteaDiff(baseUrl: string, apiPath: string): Promise<string> {
   const response = await fetch(`${baseUrl}/api/v1${apiPath}`, {
     headers: { Accept: "text/plain", ...authHeaders(baseUrl) },
@@ -298,6 +311,59 @@ export function registerWatcherTools(target: WatcherTarget, cfg: WatcherConfig):
       if (rows.length === 0) return textResult("No watcher events.");
       const lines = rows.map((r) => `#${String(r.id)} ${String(r.ts)} ${String(r.repo)} ${String(r.kind)} PR#${String(r.pr_index)} "${String(r.title)}" head=${String(r.head_sha ?? "?").slice(0, 12)}`);
       return textResult(`${rows.length} event(s):\n${lines.join("\n")}`);
+    },
+  );
+
+  registerAppTool(
+    target,
+    "create_pr",
+    {
+      ...WATCHER_TOOL_META,
+      title: "Create pull request",
+      description:
+        "Create a pull request on the watched Gitea repo. Requires the Gitea token to have write scope. Pass confirm=true to execute; anything else is a no-op.",
+      inputSchema: {
+        repo: repoField,
+        title: z.string().min(1).describe("PR title."),
+        head: z.string().min(1).describe("Source branch name (already pushed to the remote)."),
+        base: z.string().min(1).describe("Target branch name."),
+        body: z.string().optional().describe("PR description in markdown."),
+        confirm: z.boolean().describe("Must be exactly true to create the pull request."),
+      },
+    },
+    async ({ repo, title, head, base, body, confirm }: { repo?: string; title: string; head: string; base: string; body?: string; confirm?: boolean }) => {
+      const repoName = repo ?? defaultRepo;
+      if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
+      if (confirm !== true) return textResult("Aborted: pass confirm=true to actually create the pull request.");
+      const created = await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls`, { title, head, base, body: body ?? "" });
+      const pr = parsePull(created);
+      return textResult(`Pull request #${pr.number} created: ${pr.title}
+url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
+    },
+  );
+
+  registerAppTool(
+    target,
+    "submit_review",
+    {
+      ...WATCHER_TOOL_META,
+      title: "Submit pull request review",
+      description:
+        "Submit a review on a pull request via the Gitea API: a comment, approve, or request changes. Requires the Gitea token to have write scope. Pass confirm=true to execute; anything else is a no-op.",
+      inputSchema: {
+        repo: repoField,
+        index: z.number().int().positive().describe("PR number."),
+        body: z.string().min(1).describe("Review content in markdown."),
+        event: z.enum(["COMMENT", "APPROVED", "REQUEST_CHANGES"]).optional().describe("Review verdict. Defaults to COMMENT."),
+        confirm: z.boolean().describe("Must be exactly true to submit the review."),
+      },
+    },
+    async ({ repo, index, body, event, confirm }: { repo?: string; index: number; body: string; event?: "COMMENT" | "APPROVED" | "REQUEST_CHANGES"; confirm?: boolean }) => {
+      const repoName = repo ?? defaultRepo;
+      if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
+      if (confirm !== true) return textResult("Aborted: pass confirm=true to actually submit the review.");
+      await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls/${index}/reviews`, { body, event: event ?? "COMMENT" });
+      return textResult(`Review (${event ?? "COMMENT"}) submitted on PR#${index}.`);
     },
   );
 }
