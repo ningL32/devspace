@@ -380,6 +380,36 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
       return textResult(`Review (${event ?? "COMMENT"}) submitted on PR#${index}.`);
     },
   );
+
+  registerAppTool(
+    target,
+    "merge_pull_request",
+    {
+      ...WATCHER_TOOL_META,
+      title: "Merge pull request",
+      description:
+        "Merge a pull request on the watched Gitea repo. Requires write-scoped token and a mergeable PR (no conflicts, required approvals done). Merge blockers are returned in the error detail. Pass confirm=true to execute; anything else is a no-op.",
+      inputSchema: {
+        repo: repoField,
+        index: z.number().int().positive().describe("PR number."),
+        do: z.enum(["merge", "rebase", "rebase-merge", "squash"]).optional().describe("Merge method. Defaults to merge (merge commit)."),
+        merge_message: z.string().optional().describe("Custom merge commit message."),
+        delete_branch: z.boolean().optional().describe("Also delete the head branch after merging. Defaults to false."),
+        identity: z.enum(["developer", "review"]).optional().describe("Which Gitea identity performs the merge. Defaults to developer (use review to merge as Kaelo)."),
+        confirm: z.boolean().describe("Must be exactly true to merge."),
+      },
+    },
+    async ({ repo, index, do: doMethod, merge_message, delete_branch, identity, confirm }: { repo?: string; index: number; do?: "merge" | "rebase" | "rebase-merge" | "squash"; merge_message?: string; delete_branch?: boolean; identity?: "developer" | "review"; confirm?: boolean }) => {
+      const repoName = repo ?? defaultRepo;
+      if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
+      if (confirm !== true) return textResult("Aborted: pass confirm=true to actually merge.");
+      const kind = identity ?? "developer";
+      const payload: Record<string, unknown> = { Do: doMethod ?? "merge", delete_branch_after_merge: delete_branch === true };
+      if (merge_message) payload.MergeMessageField = merge_message;
+      await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls/${index}/merge`, payload, kind);
+      return textResult(`PR#${index} merged via ${String(payload.Do)} as ${kind}.`);
+    },
+  );
 }
 
 let pollerStarted = false;
