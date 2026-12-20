@@ -4,3 +4,4 @@ releases/
 .env
 *.log
 waishnav-devspace-*.tgz
+pnpm-lock.yaml

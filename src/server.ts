@@ -525,7 +525,7 @@ function processOutputSchema(): z.ZodRawShape {
 }
 
 function processToolResponse(
-  tool: "exec_command" | "write_stdin",
+  tool: string,
   workspaceId: string,
   snapshot: ProcessSnapshot,
   summary: Record<string, unknown>,
@@ -632,6 +632,55 @@ function registerCodexProcessTools(
         running: snapshot.running,
         exitCode: snapshot.exitCode,
         wallTimeMs: snapshot.wallTimeMs,
+      });
+    },
+  );
+
+  // Compatibility alias: some MCP clients/models call the shell tool "bash".
+  registerAppTool(
+    server,
+    "bash",
+    {
+      title: "Run bash command (alias of exec_command)",
+      description:
+        "Alias of exec_command. Run a shell command in a workspace. Input identical to exec_command (workspaceId + cmd); prefer exec_command in tool listings.",
+      inputSchema: {
+        workspaceId: z.string().describe(workspaceIdDescription),
+        cmd: z.string().min(1).describe("Shell command to execute."),
+        workingDirectory: z
+          .string()
+          .optional()
+          .describe("Working directory relative to the workspace root. Defaults to the workspace root."),
+      },
+      outputSchema: processOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ workspaceId, cmd, workingDirectory }) => {
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
+      const snapshot = await processSessions.start({
+        workspaceId,
+        command: cmd,
+        cwd,
+        workspaceRoot: workspace.root,
+        yieldTimeMs: 10_000,
+      });
+
+      logToolCall(config, {
+        tool: "bash",
+        workspaceId,
+        workingDirectory: workingDirectory ?? ".",
+        command: cmd,
+        commandLength: cmd.length,
+        success: true,
+        durationMs: Math.round(performance.now()),
+      });
+
+      return processToolResponse("bash", workspaceId, snapshot, {
+        command: cmd,
+        running: snapshot.running,
+        exitCode: snapshot.exitCode,
       });
     },
   );
