@@ -95,15 +95,29 @@ function credentialFor(baseUrl: string): Credential | null {
   return resolved;
 }
 
-function authHeaders(baseUrl: string): Record<string, string> {
-  const tokenFile = process.env.DEVSPACE_WATCH_TOKEN_FILE;
-  if (tokenFile) {
-    try {
-      const token = readFileSync(tokenFile, "utf8").trim();
-      if (token) return { Authorization: `token ${token}` };
-    } catch {
-      // fall through to credential helper
-    }
+function tokenFromFile(envValue: string | undefined): string | undefined {
+  if (!envValue) return undefined;
+  try {
+    const token = readFileSync(envValue, "utf8").trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Two Gitea identities: "developer" (queries + PR creation) and "review"
+// (Kaelo, architecture reviews/approvals). Review identity must never fall
+// back to the developer token - fail loudly instead.
+function authHeaders(baseUrl: string, kind: "developer" | "review" = "developer"): Record<string, string> {
+  const token =
+    kind === "review"
+      ? tokenFromFile(process.env.DEVSPACE_WATCH_REVIEW_TOKEN_FILE)
+      : tokenFromFile(process.env.DEVSPACE_WATCH_TOKEN_FILE);
+  if (token) return { Authorization: `token ${token}` };
+  if (kind === "review") {
+    throw new Error(
+      "Review identity is not configured: set DEVSPACE_WATCH_REVIEW_TOKEN_FILE to a Kaelo-scoped Gitea token file.",
+    );
   }
   const cred = credentialFor(baseUrl);
   if (!cred) return {};
@@ -111,18 +125,18 @@ function authHeaders(baseUrl: string): Record<string, string> {
   return { Authorization: `Basic ${basic}` };
 }
 
-async function giteaJson<T>(baseUrl: string, apiPath: string): Promise<T> {
+async function giteaJson<T>(baseUrl: string, apiPath: string, kind: "developer" | "review" = "developer"): Promise<T> {
   const response = await fetch(`${baseUrl}/api/v1${apiPath}`, {
-    headers: { Accept: "application/json", ...authHeaders(baseUrl) },
+    headers: { Accept: "application/json", ...authHeaders(baseUrl, kind) },
   });
   if (!response.ok) throw new Error(`Gitea API ${apiPath} failed: HTTP ${response.status}`);
   return (await response.json()) as T;
 }
 
-async function giteaWrite<T>(baseUrl: string, apiPath: string, payload: unknown): Promise<T> {
+async function giteaWrite<T>(baseUrl: string, apiPath: string, payload: unknown, kind: "developer" | "review" = "developer"): Promise<T> {
   const response = await fetch(`${baseUrl}/api/v1${apiPath}`, {
     method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json", ...authHeaders(baseUrl) },
+    headers: { Accept: "application/json", "Content-Type": "application/json", ...authHeaders(baseUrl, kind) },
     body: JSON.stringify(payload),
   });
   if (!response.ok) {
@@ -132,9 +146,9 @@ async function giteaWrite<T>(baseUrl: string, apiPath: string, payload: unknown)
   return (await response.json()) as T;
 }
 
-async function giteaDiff(baseUrl: string, apiPath: string): Promise<string> {
+async function giteaDiff(baseUrl: string, apiPath: string, kind: "developer" | "review" = "developer"): Promise<string> {
   const response = await fetch(`${baseUrl}/api/v1${apiPath}`, {
-    headers: { Accept: "text/plain", ...authHeaders(baseUrl) },
+    headers: { Accept: "text/plain", ...authHeaders(baseUrl, kind) },
   });
   if (!response.ok) throw new Error(`Gitea API ${apiPath} failed: HTTP ${response.status}`);
   const text = await response.text();
@@ -335,7 +349,7 @@ export function registerWatcherTools(target: WatcherTarget, cfg: WatcherConfig):
       const repoName = repo ?? defaultRepo;
       if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
       if (confirm !== true) return textResult("Aborted: pass confirm=true to actually create the pull request.");
-      const created = await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls`, { title, head, base, body: body ?? "" });
+      const created = await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls`, { title, head, base, body: body ?? "" }, "developer");
       const pr = parsePull(created);
       return textResult(`Pull request #${pr.number} created: ${pr.title}
 url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
@@ -362,7 +376,7 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
       const repoName = repo ?? defaultRepo;
       if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
       if (confirm !== true) return textResult("Aborted: pass confirm=true to actually submit the review.");
-      await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls/${index}/reviews`, { body, event: event ?? "COMMENT" });
+      await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls/${index}/reviews`, { body, event: event ?? "COMMENT" }, "review");
       return textResult(`Review (${event ?? "COMMENT"}) submitted on PR#${index}.`);
     },
   );
