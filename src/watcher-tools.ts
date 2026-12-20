@@ -1,0 +1,352 @@
+// Git watcher: Gitea PR monitoring tools + event ledger (node:sqlite) + polling loop.
+// Enabled via env: DEVSPACE_WATCH_ENABLED=1
+//   DEVSPACE_WATCH_GITEA_BASE   (default https://gitea.hysum.com.cn)
+//   DEVSPACE_WATCH_REPOS        (comma-separated "owner/name", e.g. "ai-team/erp-service")
+//   DEVSPACE_WATCH_INTERVAL_MS  (default 60000)
+//   DEVSPACE_WATCH_DB           (default ~/.devspace/watcher.db)
+//   DEVSPACE_WATCH_TOKEN_FILE   (file containing a Gitea access token; preferred auth)
+// Credentials: read on demand from `git credential fill` for the Gitea host; values are
+// held in memory only and never logged.
+import * as z from "zod/v4";
+import { spawnSync } from "node:child_process";
+// @ts-ignore node:sqlite ships without bundled types in some toolchains
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+const WATCHER_TOOL_META = {
+  _meta: {
+    ui: {
+      resourceUri: "ui://devspace/workspace-app.html",
+      visibility: ["model"],
+    },
+  },
+};
+
+type WatcherTarget = Parameters<typeof registerAppTool>[0];
+
+export type WatcherConfig = {
+  enabled: boolean;
+  giteaBase: string;
+  repos: string[];
+  intervalMs: number;
+  dbPath: string;
+};
+
+export type GiteaPull = {
+  number: number;
+  title: string;
+  state: string;
+  head_ref?: string;
+  head_sha?: string;
+  base_ref?: string;
+  user?: string;
+  updated_at?: string;
+  created_at?: string;
+};
+
+export function loadWatcherConfig(env: NodeJS.ProcessEnv = process.env): WatcherConfig {
+  const flag = (env.DEVSPACE_WATCH_ENABLED ?? "").toLowerCase();
+  const enabled = flag === "1" || flag === "true" || flag === "yes" || flag === "on";
+  const repos = (env.DEVSPACE_WATCH_REPOS ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const intervalRaw = Number(env.DEVSPACE_WATCH_INTERVAL_MS ?? 60_000);
+  const intervalMs = Number.isFinite(intervalRaw) && intervalRaw >= 10_000 ? intervalRaw : 60_000;
+  return {
+    enabled,
+    giteaBase: (env.DEVSPACE_WATCH_GITEA_BASE ?? "https://gitea.hysum.com.cn").replace(/\/+$/u, ""),
+    repos,
+    intervalMs,
+    dbPath: env.DEVSPACE_WATCH_DB ?? path.join(os.homedir(), ".devspace", "watcher.db"),
+  };
+}
+
+type Credential = { username: string; password: string };
+const credentialCache = new Map<string, Credential | null>();
+
+function credentialFor(baseUrl: string): Credential | null {
+  const cached = credentialCache.get(baseUrl);
+  if (cached !== undefined) return cached;
+  let resolved: Credential | null = null;
+  try {
+    const host = new URL(baseUrl).host;
+    const result = spawnSync(
+      "git",
+      ["credential", "fill"],
+      { input: `protocol=https\nhost=${host}\n\n`, encoding: "utf8", timeout: 15_000, windowsHide: true },
+    );
+    if (result.status === 0 && result.stdout) {
+      const fields: Record<string, string> = {};
+      for (const line of result.stdout.split("\n")) {
+        const eq = line.indexOf("=");
+        if (eq > 0) fields[line.slice(0, eq)] = line.slice(eq + 1);
+      }
+      if (fields.username && fields.password) {
+        resolved = { username: fields.username, password: fields.password };
+      }
+    }
+  } catch {
+    resolved = null;
+  }
+  credentialCache.set(baseUrl, resolved);
+  return resolved;
+}
+
+function authHeaders(baseUrl: string): Record<string, string> {
+  const tokenFile = process.env.DEVSPACE_WATCH_TOKEN_FILE;
+  if (tokenFile) {
+    try {
+      const token = readFileSync(tokenFile, "utf8").trim();
+      if (token) return { Authorization: `token ${token}` };
+    } catch {
+      // fall through to credential helper
+    }
+  }
+  const cred = credentialFor(baseUrl);
+  if (!cred) return {};
+  const basic = Buffer.from(`${cred.username}:${cred.password}`).toString("base64");
+  return { Authorization: `Basic ${basic}` };
+}
+
+async function giteaJson<T>(baseUrl: string, apiPath: string): Promise<T> {
+  const response = await fetch(`${baseUrl}/api/v1${apiPath}`, {
+    headers: { Accept: "application/json", ...authHeaders(baseUrl) },
+  });
+  if (!response.ok) throw new Error(`Gitea API ${apiPath} failed: HTTP ${response.status}`);
+  return (await response.json()) as T;
+}
+
+async function giteaDiff(baseUrl: string, apiPath: string): Promise<string> {
+  const response = await fetch(`${baseUrl}/api/v1${apiPath}`, {
+    headers: { Accept: "text/plain", ...authHeaders(baseUrl) },
+  });
+  if (!response.ok) throw new Error(`Gitea API ${apiPath} failed: HTTP ${response.status}`);
+  const text = await response.text();
+  const cap = 120_000;
+  return text.length > cap ? `${text.slice(0, cap)}\n...[truncated ${text.length - cap} chars]` : text;
+}
+
+function parsePull(raw: unknown): GiteaPull {
+  const p = (raw ?? {}) as Record<string, unknown>;
+  const head = (p.head ?? {}) as Record<string, unknown>;
+  const base = (p.base ?? {}) as Record<string, unknown>;
+  const user = (p.user ?? {}) as Record<string, unknown>;
+  return {
+    number: Number(p.number ?? 0),
+    title: String(p.title ?? ""),
+    state: String(p.state ?? "unknown"),
+    head_ref: head.ref === undefined ? undefined : String(head.ref),
+    head_sha: head.sha === undefined ? undefined : String(head.sha),
+    base_ref: base.ref === undefined ? undefined : String(base.ref),
+    user: user.login === undefined ? undefined : String(user.login),
+    updated_at: p.updated_at === undefined ? undefined : String(p.updated_at),
+    created_at: p.created_at === undefined ? undefined : String(p.created_at),
+  };
+}
+
+export class WatcherLedger {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS pr_seen (
+        repo TEXT NOT NULL,
+        pr_index INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        state TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        PRIMARY KEY (repo, pr_index)
+      );
+      CREATE TABLE IF NOT EXISTS pr_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        pr_index INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        head_sha TEXT,
+        processed INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+  }
+
+  recordEvent(repo: string, kind: string, pr: GiteaPull): void {
+    this.db.prepare(
+      "INSERT INTO pr_events (ts, repo, kind, pr_index, title, head_sha) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(
+      new Date().toISOString(),
+      repo,
+      kind,
+      pr.number,
+      pr.title,
+      pr.head_sha ?? null,
+    );
+  }
+
+  markSeen(repo: string, pr: GiteaPull): void {
+    this.db.prepare(
+      `INSERT INTO pr_seen (repo, pr_index, head_sha, state, last_seen) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (repo, pr_index) DO UPDATE SET head_sha = excluded.head_sha, state = excluded.state, last_seen = excluded.last_seen`,
+    ).run(repo, pr.number, pr.head_sha ?? "", pr.state, new Date().toISOString());
+  }
+
+  seenHead(repo: string, prIndex: number): { head_sha: string; state: string } | null {
+    const row = this.db.prepare(
+      "SELECT head_sha, state FROM pr_seen WHERE repo = ? AND pr_index = ?",
+    ).get(repo, prIndex) as { head_sha: string; state: string } | undefined;
+    return row ?? null;
+  }
+
+  listEvents(repo: string | null, includeProcessed: boolean, limit: number): Array<Record<string, unknown>> {
+    const where = repo
+      ? (includeProcessed ? "WHERE repo = ?" : "WHERE repo = ? AND processed = 0")
+      : (includeProcessed ? "" : "WHERE processed = 0");
+    const params: Array<string | number> = repo ? [repo, limit] : [limit];
+    const rows = this.db.prepare(
+      `SELECT id, ts, repo, kind, pr_index, title, head_sha FROM pr_events ${where} ORDER BY id DESC LIMIT ?`,
+    ).all(...params) as Array<Record<string, unknown>>;
+    if (!includeProcessed) {
+      this.db.prepare("UPDATE pr_events SET processed = 1 WHERE processed = 0").run();
+    }
+    return rows;
+  }
+}
+
+function textResult(text: string): { content: Array<{ type: "text"; text: string }> } {
+  return { content: [{ type: "text", text }] };
+}
+
+export function registerWatcherTools(target: WatcherTarget, cfg: WatcherConfig): void {
+  const ledger = new WatcherLedger(cfg.dbPath);
+  const defaultRepo = cfg.repos[0];
+  const repoField = z
+    .string()
+    .optional()
+    .describe(`Gitea repo as "owner/name". Defaults to ${defaultRepo ?? "(no default configured)"}.`);
+
+  registerAppTool(
+    target,
+    "list_pull_requests",
+    {
+      ...WATCHER_TOOL_META,
+      title: "List pull requests",
+      description:
+        "List pull requests on the watched Gitea repo, live from the Gitea API. Use this to check which PRs are open and their current head SHAs.",
+      inputSchema: {
+        repo: repoField,
+        state: z.enum(["open", "closed", "all"]).optional().describe("PR state filter. Defaults to open."),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ repo, state }: { repo?: string; state?: "open" | "closed" | "all" }) => {
+      const repoName = repo ?? defaultRepo;
+      if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
+      const pulls = await giteaJson<unknown[]>(cfg.giteaBase, `/repos/${repoName}/pulls?state=${state ?? "open"}&limit=50`);
+      const rows = pulls.map((p) => parsePull(p));
+      const summary = rows
+        .map((p) => `#${p.number} [${p.state}] ${p.title}\n    head=${p.head_sha?.slice(0, 12) ?? "?"} base=${p.base_ref ?? "?"} by=${p.user ?? "?"} updated=${p.updated_at ?? "?"}`)
+        .join("\n");
+      return textResult(rows.length === 0 ? "No pull requests." : `${rows.length} pull request(s):\n${summary}`);
+    },
+  );
+
+  registerAppTool(
+    target,
+    "get_pr_diff",
+    {
+      ...WATCHER_TOOL_META,
+      title: "Get pull request diff",
+      description:
+        "Fetch the full code diff of a pull request from the Gitea API. Use list_pull_requests first to find PR numbers.",
+      inputSchema: {
+        repo: repoField,
+        index: z.number().int().positive().describe("PR number (the pull request index on Gitea)."),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ repo, index }: { repo?: string; index: number }) => {
+      const repoName = repo ?? defaultRepo;
+      if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
+      const diff = await giteaDiff(cfg.giteaBase, `/repos/${repoName}/pulls/${index}.diff`);
+      return textResult(diff || "(empty diff)");
+    },
+  );
+
+  registerAppTool(
+    target,
+    "get_events",
+    {
+      ...WATCHER_TOOL_META,
+      title: "Get watcher events",
+      description:
+        "Read PR events recorded by the Git watcher poller (new PRs, PR updates, state changes). Returned unprocessed events are marked processed, so the next call only returns newer events. Pass include_processed=true to re-read history.",
+      inputSchema: {
+        repo: repoField,
+        include_processed: z.boolean().optional().describe("Include already-processed events. Defaults to false."),
+        limit: z.number().int().positive().max(200).optional().describe("Max events to return. Defaults to 50."),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ repo, include_processed, limit }: { repo?: string; include_processed?: boolean; limit?: number }) => {
+      const repoName = repo ?? null;
+      const rows = ledger.listEvents(repoName, include_processed === true, limit ?? 50);
+      if (rows.length === 0) return textResult("No watcher events.");
+      const lines = rows.map((r) => `#${String(r.id)} ${String(r.ts)} ${String(r.repo)} ${String(r.kind)} PR#${String(r.pr_index)} "${String(r.title)}" head=${String(r.head_sha ?? "?").slice(0, 12)}`);
+      return textResult(`${rows.length} event(s):\n${lines.join("\n")}`);
+    },
+  );
+}
+
+export function startWatcherPolling(cfg: WatcherConfig): void {
+  if (!cfg.enabled || cfg.repos.length === 0) return;
+  const ledger = new WatcherLedger(cfg.dbPath);
+  let busy = false;
+
+  const pollOnce = async (): Promise<void> => {
+    if (busy) return;
+    busy = true;
+    try {
+      for (const repo of cfg.repos) {
+        const pulls = await giteaJson<unknown[]>(cfg.giteaBase, `/repos/${repo}/pulls?state=all&limit=50`);
+        for (const raw of pulls) {
+          const pr = parsePull(raw);
+          if (!pr.number || !pr.head_sha) continue;
+          const prior = ledger.seenHead(repo, pr.number);
+          if (!prior) {
+            // First sighting only creates a baseline; an already-closed/merged PR is
+            // history, not news. Only open PRs surface as pr_opened events.
+            ledger.markSeen(repo, pr);
+            if (pr.state === "open") ledger.recordEvent(repo, "pr_opened", pr);
+          } else if (prior.state !== pr.state) {
+            ledger.recordEvent(repo, `pr_${pr.state}`, pr);
+            ledger.markSeen(repo, pr);
+          } else if (prior.head_sha !== pr.head_sha) {
+            ledger.recordEvent(repo, "pr_updated", pr);
+            ledger.markSeen(repo, pr);
+          } else {
+            ledger.markSeen(repo, pr);
+          }
+        }
+      }
+    } catch (error) {
+      console.log(`[watcher] poll failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      busy = false;
+    }
+  };
+
+  const timer = setInterval(() => {
+    void pollOnce();
+  }, cfg.intervalMs);
+  timer.unref();
+  const first = setTimeout(() => {
+    void pollOnce();
+  }, 5_000);
+  first.unref();
+  console.log(`[watcher] polling ${cfg.repos.join(", ")} every ${cfg.intervalMs}ms (db: ${cfg.dbPath})`);
+}

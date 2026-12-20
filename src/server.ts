@@ -23,6 +23,8 @@ import {
   registerArtifactTools,
 } from "./artifact-tools.js";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
+export type { ServerConfig };
+import { loadWatcherConfig, registerWatcherTools, startWatcherPolling } from "./watcher-tools.js";
 import {
   createOpenAIIncomingArtifactAdapter,
   type IncomingArtifactAdapter,
@@ -133,7 +135,7 @@ type EmptyToolDefinitionMeta = Record<string, unknown> & {
   "ui/resourceUri"?: string;
 };
 
-interface ToolWidgetDescriptorMeta {
+export interface ToolWidgetDescriptorMeta {
   _meta: ToolDefinitionMeta | EmptyToolDefinitionMeta;
 }
 
@@ -148,7 +150,7 @@ function shouldAttachWidget(mode: WidgetMode, kind: ToolWidgetKind): boolean {
   }
 }
 
-function toolWidgetDescriptorMeta(
+export function toolWidgetDescriptorMeta(
   config: ServerConfig,
   kind: ToolWidgetKind,
 ): ToolWidgetDescriptorMeta {
@@ -1656,6 +1658,12 @@ export function createMcpServer(
       workspaces,
       incomingArtifactAdapters,
     });
+  }
+
+  const watcherConfig = loadWatcherConfig(process.env);
+  if (watcherConfig.enabled) {
+    registerWatcherTools(server, watcherConfig);
+    startWatcherPolling(watcherConfig);
   }
 
   return server;
