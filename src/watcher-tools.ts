@@ -302,8 +302,14 @@ export function registerWatcherTools(target: WatcherTarget, cfg: WatcherConfig):
   );
 }
 
+let pollerStarted = false;
+
 export function startWatcherPolling(cfg: WatcherConfig): void {
+  // v1.0.7 runs createMcpServer once per MCP session; without this guard one
+  // polling timer would be spawned per session (64x observed in one day).
+  if (pollerStarted) return;
   if (!cfg.enabled || cfg.repos.length === 0) return;
+  pollerStarted = true;
   const ledger = new WatcherLedger(cfg.dbPath);
   let busy = false;
 
