@@ -15,6 +15,9 @@ import { mkdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { writeFileTool, editFileTool } from "./pi-tools.js";
+import type { WorkspaceRegistry } from "./workspaces.js";
+import type { ServerConfig } from "./config.js";
 const WATCHER_TOOL_META = {
   _meta: {
     ui: {
@@ -248,7 +251,12 @@ function textResult(text: string): { content: Array<{ type: "text"; text: string
   return { content: [{ type: "text", text }] };
 }
 
-export function registerWatcherTools(target: WatcherTarget, cfg: WatcherConfig): void {
+export function registerWatcherTools(
+  target: WatcherTarget,
+  cfg: WatcherConfig,
+  workspaces: WorkspaceRegistry,
+  config: ServerConfig,
+): void {
   const ledger = new WatcherLedger(cfg.dbPath);
   const defaultRepo = cfg.repos[0];
   const repoField = z
@@ -472,6 +480,81 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
       return textResult(`PR#${index} merged via ${String(payload.Do)} as ${kind}.`);
     },
   );
+
+  // Compatibility aliases: some MCP clients/models expect generic "write"/"edit"
+  // tools. Registered only when the names are free (codex tool mode leaves them
+  // unregistered); a mode switch to "full" would make upstream register the real
+  // ones first, so failures here are swallowed to keep startup safe.
+  try {
+    registerAppTool(
+      target,
+      "write",
+      {
+        ...WATCHER_TOOL_META,
+      title: "Write file",
+        description:
+          "Create or completely overwrite a file in a workspace. For targeted changes to existing files prefer edit.",
+        inputSchema: {
+          workspaceId: z.string().describe("Workspace ID from open_workspace."),
+          path: z.string().describe("File path relative to the workspace root."),
+          content: z.string().describe("Complete new file content."),
+        },
+        annotations: { readOnlyHint: false },
+      },
+      async ({ workspaceId, path, content }: { workspaceId: string; path: string; content: string }) => {
+        const workspace = workspaces.getWorkspace(workspaceId);
+        workspaces.resolvePath(workspace, path);
+        const response = await writeFileTool(
+          { path, content },
+          { cwd: workspace.root, root: workspace.root },
+        );
+        if (response.isError) {
+          const msg = response.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+          return { content: [{ type: "text", text: msg }], isError: true };
+        }
+        return { content: [{ type: "text", text: `Written ${path} (${content.length} chars).` }] };
+      },
+    );
+
+    registerAppTool(
+      target,
+      "edit",
+      {
+        ...WATCHER_TOOL_META,
+      title: "Edit file",
+        description:
+          "Targeted edits in a workspace file: exact-text replacements. Each edit replaces oldText (must match uniquely) with newText.",
+        inputSchema: {
+          workspaceId: z.string().describe("Workspace ID from open_workspace."),
+          path: z.string().describe("File path relative to the workspace root."),
+          edits: z
+            .array(
+              z.object({
+                oldText: z.string().min(1).describe("Exact text to replace. Must match uniquely in the original file."),
+                newText: z.string().describe("Replacement text."),
+              }),
+            )
+            .min(1),
+        },
+        annotations: { readOnlyHint: false },
+      },
+      async ({ workspaceId, path, edits }: { workspaceId: string; path: string; edits: Array<{ oldText: string; newText: string }> }) => {
+        const workspace = workspaces.getWorkspace(workspaceId);
+        workspaces.resolvePath(workspace, path);
+        const response = await editFileTool(
+          { path, edits },
+          { cwd: workspace.root, root: workspace.root },
+        );
+        if (response.isError) {
+          const msg = response.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+          return { content: [{ type: "text", text: msg }], isError: true };
+        }
+        return { content: [{ type: "text", text: `Edited ${path} (${edits.length} edit(s)).` }] };
+      },
+    );
+  } catch (error) {
+    console.log(`[watcher] compat write/edit registration skipped: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 let pollerStarted = false;

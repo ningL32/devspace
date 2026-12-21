@@ -1711,7 +1711,7 @@ export function createMcpServer(
 
   const watcherConfig = loadWatcherConfig(process.env);
   if (watcherConfig.enabled) {
-    registerWatcherTools(server, watcherConfig);
+    registerWatcherTools(server, watcherConfig, workspaces, config);
     startWatcherPolling(watcherConfig);
   }
 
