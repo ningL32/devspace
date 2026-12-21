@@ -11,7 +11,7 @@ import * as z from "zod/v4";
 import { spawnSync } from "node:child_process";
 // @ts-ignore node:sqlite ships without bundled types in some toolchains
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
@@ -478,6 +478,46 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
       if (merge_message) payload.MergeMessageField = merge_message;
       await giteaWrite<unknown>(cfg.giteaBase, `/repos/${repoName}/pulls/${index}/merge`, payload, kind);
       return textResult(`PR#${index} merged via ${String(payload.Do)} as ${kind}.`);
+    },
+  );
+
+  // Workspace discovery: aggregates every root ever registered in the persistent
+  // session store (~/.local/share/devspace/devspace.sqlite, shared with the serve
+  // process). Read-only connection so the tool never contends with server writes.
+  registerAppTool(
+    target,
+    "list_workspaces",
+    {
+      ...WATCHER_TOOL_META,
+      title: "List registered workspaces",
+      description:
+        "List all project roots that have ever been opened as DevSpace workspaces, from the persistent session store (survives restarts). Each row is one project root with its session count, first-seen date, last-used time, and session statuses. Use this to discover which projects exist on this machine.",
+      inputSchema: {
+        limit: z.number().int().positive().max(200).optional().describe("Max workspace roots to return. Defaults to 50."),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ limit }: { limit?: number }) => {
+      const dbPath = path.join(os.homedir(), ".local", "share", "devspace", "devspace.sqlite");
+      if (!existsSync(dbPath)) {
+        return textResult("No workspace session store found (devspace.sqlite does not exist yet).");
+      }
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        const rows = db.prepare(
+          `SELECT root, COUNT(*) sessions, MIN(created_at) first_seen, MAX(last_used_at) last_used, GROUP_CONCAT(DISTINCT status) statuses
+           FROM workspace_sessions GROUP BY root ORDER BY MAX(last_used_at) DESC LIMIT ?`,
+        ).all(limit ?? 50) as Array<{ root: string; sessions: number; first_seen: string | null; last_used: string | null; statuses: string | null }>;
+        if (rows.length === 0) return textResult("No registered workspaces.");
+        const lines = rows.map((r) =>
+          `${r.root} | sessions=${r.sessions} | first=${r.first_seen === null ? "?" : String(r.first_seen).slice(0, 10)} | last=${r.last_used ?? "?"} | status=${r.statuses ?? "?"}`);
+        return textResult(`${rows.length} workspace root(s):\n${lines.join("\n")}`);
+      } catch (error) {
+        return textResult(`Failed to read workspace sessions: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        db?.close();
+      }
     },
   );
 
