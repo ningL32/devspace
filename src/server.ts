@@ -38,6 +38,7 @@ import {
   requestPath,
 } from "./logger.js";
 import { readFileTool } from "./pi-tools.js";
+import { loadWatcherConfig, registerWatcherTools, startWatcherPolling } from "./watcher-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import {
   compileMcpRegistrationSurface,
@@ -447,6 +448,7 @@ export function createMcpServer(
       void codeModeExecutions.shutdown();
     };
   }
+
 
   return server;
 }
@@ -932,6 +934,13 @@ function registerMcpSurface(
       incomingArtifactAdapters,
     });
   }
+  // Git watcher (Kaelo dual-identity Gitea PR tools + write/edit compat aliases)
+  // Registered directly on the server so it runs regardless of code mode.
+  const watcherConfig = loadWatcherConfig(process.env);
+  if (watcherConfig.enabled) {
+    registerWatcherTools(server, watcherConfig, workspaces, processSessions);
+    startWatcherPolling(watcherConfig);
+  }
 }
 
 function executionResponse(snapshot: ExecutionSnapshot) {
@@ -954,6 +963,7 @@ function executionResponse(snapshot: ExecutionSnapshot) {
     structuredContent: { ...structured, result: JSON.stringify(structured.result) },
   };
 }
+
 
 function registerCodeModeTools(
   target: McpRegistrationTarget,
