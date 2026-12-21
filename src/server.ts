@@ -51,6 +51,7 @@ import { conversationScopeIdFromRequestMeta } from "./request-meta.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
 import { DEVSPACE_VERSION } from "./version.js";
+import { loadWatcherConfig, registerWatcherTools, startWatcherPolling } from "./watcher-tools.js";
 import { createWorkspaceStore } from "./workspace-store.js";
 import { WorkspaceActivityJournal } from "./workspace-activity-journal.js";
 import { WorkspaceActivityStore } from "./workspace-activity-store.js";
@@ -1113,6 +1114,14 @@ export function createServer(
     getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
   );
 
+  // Git watcher (opt-in Gitea PR tools + event ledger). Config is resolved once
+  // per server; tool registration runs inside the surface callback so both tool
+  // surface modes get the watcher tools, and polling starts exactly once.
+  const watcherConfig = loadWatcherConfig(process.env, {
+    stateDir: config.stateDir,
+    logging: config.logging,
+  });
+
   const compileModernSurface = (name: ToolSurfaceName) => {
     const toolSurface = getToolSurface(config.experimentalCodeMode ? "codex" : name);
 
@@ -1131,6 +1140,10 @@ export function createServer(
         codeModeExecutions,
         workspaceActivityJournal,
       );
+
+      if (watcherConfig.enabled) {
+        registerWatcherTools(target, watcherConfig, workspaces, processSessions, workspaceAppDescriptorMeta(config));
+      }
     });
 
     return { toolSurface, bind };
@@ -1140,6 +1153,10 @@ export function createServer(
     codex: compileModernSurface("codex"),
     claude: compileModernSurface("claude"),
   } satisfies Record<ToolSurfaceName, ReturnType<typeof compileModernSurface>>;
+
+  if (watcherConfig.enabled) {
+    startWatcherPolling(watcherConfig);
+  }
 
   const logMcpHandlerError = (error: Error) => logEvent(
     config.logging,
