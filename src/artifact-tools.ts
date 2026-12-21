@@ -1,19 +1,24 @@
+import { isObjectValue, isJsonString } from "./json-value.js";
+import type { WireInput, JsonObject } from "./json-value.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import {
-  link,
-  lstat,
   mkdir,
   open,
-  readdir,
-  unlink,
   type FileHandle,
 } from "node:fs/promises";
 import { isAbsolute, join, normalize, sep } from "node:path";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
+import {
+  assertSameArtifactEntry,
+  createPathArtifactDestinationDirectory,
+  type ArtifactDestinationDirectory,
+  type ArtifactFile,
+} from "./artifact-destination.js";
 import { ArtifactError } from "./artifact-error.js";
+import { parseSafeWindowsArtifactRelativePath } from "./artifact-path-windows.js";
 import type { ServerConfig } from "./config.js";
 import {
   describeIncomingArtifactValue,
@@ -29,13 +34,14 @@ const ARTIFACT_WRITE_ANNOTATIONS = {
   idempotentHint: false,
   openWorldHint: true,
 };
+
 const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const DIRECTORY_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | NO_FOLLOW;
 const PARTIAL_PREFIX = ".devspace-download-";
 const PARTIAL_SUFFIX = ".partial";
 const STALE_PARTIAL_AGE_MS = 24 * 60 * 60 * 1_000;
 const MAX_STALE_PARTIAL_CLEANUP = 32;
-const ARTIFACT_DOWNLOAD_PLATFORMS = new Set<NodeJS.Platform>(["linux"]);
+const ARTIFACT_DOWNLOAD_PLATFORMS = new Set<NodeJS.Platform>(["linux", "darwin", "win32"]);
 
 const openAIFileReferenceInputSchema = z.strictObject({
   download_url: z.string(),
@@ -70,12 +76,6 @@ export function isArtifactDownloadSupportedPlatform(
   return ARTIFACT_DOWNLOAD_PLATFORMS.has(platform);
 }
 
-interface SecureDestinationDirectory {
-  handle: FileHandle;
-  anchorPath: string;
-  close(): Promise<void>;
-}
-
 interface ArtifactDestination {
   path: string;
   parentParts: string[];
@@ -83,7 +83,7 @@ interface ArtifactDestination {
 }
 
 export function registerArtifactTools(
-  server: McpServer,
+  server: Pick<McpServer, "registerTool">,
   {
     config,
     workspaces,
@@ -98,13 +98,13 @@ export function registerArtifactTools(
     {
       title: "Download attached or generated file",
       description:
-        "Stream one MCP-host-provided native file to a requested relative path inside a workspace. Existing destinations, arbitrary URLs, absolute paths, traversal, symlinked parents, source filesystem paths, and malformed file objects are rejected.",
+        "Save an attached or generated file to a relative path inside a workspace. The destination must not already exist.",
       inputSchema: {
         file: openAIFileReferenceInputSchema.describe(
-          "Native file value authorized and supplied by the MCP host.",
+          "Attached or generated file to save.",
         ),
-        workspaceId: z.string().min(1).describe(
-          "Workspace to use. Reuse the current project's workspaceId.",
+        workspace_id: z.string().min(1).describe(
+          "Workspace to use. Reuse the current project's workspace_id.",
         ),
         path: z.string().min(1).describe(
           "Relative destination path inside the selected workspace. The destination must not already exist.",
@@ -117,7 +117,8 @@ export function registerArtifactTools(
       annotations: ARTIFACT_WRITE_ANNOTATIONS,
     },
     async (input) => executeArtifactTool(config, input, async () => {
-      const workspace = workspaces.getWorkspace(input.workspaceId);
+      const workspace = await workspaces.getWorkspace(input.workspace_id);
+
       const downloaded = await downloadIncomingArtifact({
         registry: incomingRegistry,
         workspaceId: workspace.id,
@@ -126,6 +127,7 @@ export function registerArtifactTools(
         file: input.file,
         path: input.path,
       });
+
       return {
         publicResult: { path: downloaded.path },
         logResult: downloaded,
@@ -148,28 +150,30 @@ export async function downloadIncomingArtifact({
   maxFileBytes,
   file,
   path,
-  publishLink = link,
+  publishEntry = defaultPublishEntry,
 }: {
   registry: IncomingArtifactAdapterRegistry;
   workspaceId: string;
   workspaceRoot: string;
   maxFileBytes: number;
-  file: unknown;
+  file: WireInput;
   path: string;
-  publishLink?: typeof link;
+  publishEntry?: typeof defaultPublishEntry;
 }): Promise<DownloadIncomingArtifactResult> {
   if (!isArtifactDownloadSupportedPlatform()) {
     throw new ArtifactError(
       "artifact_platform_unsupported",
-      "Native file download requires descriptor-anchored directory operations on this platform.",
+      "Native file download requires secure platform filesystem primitives.",
     );
   }
+
   if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1) {
     throw new ArtifactError(
       "artifact_limit_invalid",
       "Artifact file-size limit must be a positive integer.",
     );
   }
+
   if (!workspaceId) {
     throw new ArtifactError(
       "artifact_workspace_invalid",
@@ -179,10 +183,9 @@ export async function downloadIncomingArtifact({
 
   const destination = normalizeArtifactDestination(path);
   const opened = await registry.open(file);
-  let workspaceHandle: FileHandle | undefined;
-  let destinationDirectory: SecureDestinationDirectory | undefined;
-  let partialPath: string | undefined;
-  let handle: FileHandle | undefined;
+  let destinationDirectory: ArtifactDestinationDirectory | undefined;
+  let partialName: string | undefined;
+  let artifactFile: ArtifactFile | undefined;
 
   try {
     if (opened.size !== undefined && opened.size > maxFileBytes) {
@@ -192,38 +195,32 @@ export async function downloadIncomingArtifact({
       );
     }
 
-    workspaceHandle = await openDirectoryNoFollow(
+    destinationDirectory = await prepareArtifactDestinationDirectory(
       workspaceRoot,
-      "artifact_workspace_unsafe",
-      "Selected workspace root is not a real directory.",
-    );
-    destinationDirectory = await prepareDestinationDirectory(
-      workspaceHandle,
       destination.parentParts,
     );
     await cleanupStalePartials(destinationDirectory);
 
-    partialPath = join(
-      destinationDirectory.anchorPath,
-      `${PARTIAL_PREFIX}${randomUUID()}${PARTIAL_SUFFIX}`,
-    );
-    handle = await open(
-      partialPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NO_FOLLOW,
+    partialName = `${PARTIAL_PREFIX}${randomUUID()}${PARTIAL_SUFFIX}`;
+    artifactFile = await destinationDirectory.createExclusiveFile(
+      partialName,
       0o600,
     );
 
     const hash = createHash("sha256");
     let size = 0;
+
     for await (const value of opened.stream) {
       const chunk = incomingStreamChunk(value);
+
       if (size + chunk.length > maxFileBytes) {
         throw new ArtifactError(
           "artifact_file_too_large",
           "Native file exceeds the configured per-file limit.",
         );
       }
-      await writeAll(handle, chunk, size);
+
+      await artifactFile.writeAll(chunk, size);
       hash.update(chunk);
       size += chunk.length;
     }
@@ -235,8 +232,9 @@ export async function downloadIncomingArtifact({
       );
     }
 
-    await handle.sync();
-    const writtenEntry = await handle.stat();
+    await artifactFile.sync();
+    const writtenEntry = await artifactFile.stat();
+
     if (!writtenEntry.isFile() || writtenEntry.size !== size) {
       throw new ArtifactError(
         "artifact_write_integrity_failed",
@@ -244,30 +242,21 @@ export async function downloadIncomingArtifact({
       );
     }
 
-    const partialEntry = await lstat(partialPath);
-    if (
-      partialEntry.isSymbolicLink()
-      || !partialEntry.isFile()
-      || partialEntry.dev !== writtenEntry.dev
-      || partialEntry.ino !== writtenEntry.ino
-      || partialEntry.size !== writtenEntry.size
-    ) {
-      throw new ArtifactError(
-        "artifact_partial_unsafe",
-        "Native file partial changed before publication.",
-      );
-    }
+    assertSameArtifactEntry(
+      await destinationDirectory.statRegularFile(partialName),
+      writtenEntry,
+      "artifact_partial_unsafe",
+    );
 
     await publishDestination(
       destinationDirectory,
-      partialPath,
+      partialName,
       destination.name,
       writtenEntry,
-      handle,
-      publishLink,
+      publishEntry,
     );
-    await unlink(partialPath).catch(() => undefined);
-    partialPath = undefined;
+    await destinationDirectory.unlink(partialName).catch(() => undefined);
+    partialName = undefined;
 
     return {
       path: destination.path,
@@ -278,36 +267,38 @@ export async function downloadIncomingArtifact({
     opened.stream.destroy();
     throw error;
   } finally {
-    await handle?.close().catch(() => undefined);
-    if (partialPath) await unlink(partialPath).catch(() => undefined);
+    await artifactFile?.close().catch(() => undefined);
+
+    if (partialName) await destinationDirectory?.unlink(partialName).catch(() => undefined);
     await destinationDirectory?.close().catch(() => undefined);
-    await workspaceHandle?.close().catch(() => undefined);
   }
 }
 
 export function artifactToolLogFields(
-  input: Record<string, unknown>,
-): Record<string, unknown> {
+  input: JsonObject,
+): JsonObject {
   return {
     fileProvided: input.file !== undefined,
-    fileReferenceShape: describeIncomingArtifactValue(input.file),
+    "fileReferenceShape": describeIncomingArtifactValue(input.file),
     downloadUrlHostname: incomingFileDownloadHostname(input.file),
-    workspaceId: input.workspaceId,
+    workspaceId: input.workspace_id,
     path: input.path,
   };
 }
 
 async function executeArtifactTool(
   config: ServerConfig,
-  input: Record<string, unknown>,
+  input: JsonObject,
   operation: () => Promise<{
     publicResult: { path: string };
     logResult: DownloadIncomingArtifactResult;
   }>,
 ) {
   const startedAt = performance.now();
+
   try {
     const { publicResult, logResult } = await operation();
+
     if (config.logging.toolCalls) {
       logEvent(config.logging, "info", "artifact_tool_call", {
         tool: "download_artifact",
@@ -319,6 +310,7 @@ async function executeArtifactTool(
         durationMs: Math.round(performance.now() - startedAt),
       });
     }
+
     return artifactToolResponse(publicResult);
   } catch (error) {
     if (config.logging.toolCalls) {
@@ -330,6 +322,7 @@ async function executeArtifactTool(
         durationMs: Math.round(performance.now() - startedAt),
       });
     }
+
     throw error;
   }
 }
@@ -347,12 +340,15 @@ async function openDirectoryNoFollow(
   message: string,
 ): Promise<FileHandle> {
   let handle: FileHandle | undefined;
+
   try {
     handle = await open(path, DIRECTORY_FLAGS);
     await assertDirectoryHandle(handle);
+
     return handle;
   } catch (error) {
     await handle?.close().catch(() => undefined);
+
     if (error instanceof ArtifactError) throw error;
     throw new ArtifactError(code, message);
   }
@@ -360,6 +356,7 @@ async function openDirectoryNoFollow(
 
 async function assertDirectoryHandle(handle: FileHandle): Promise<void> {
   const entry = await handle.stat();
+
   if (!entry.isDirectory()) {
     throw new ArtifactError(
       "artifact_directory_unsafe",
@@ -369,15 +366,56 @@ async function assertDirectoryHandle(handle: FileHandle): Promise<void> {
 }
 
 function descriptorDirectoryPath(handle: FileHandle): string {
-  if (isArtifactDownloadSupportedPlatform()) return `/proc/self/fd/${handle.fd}`;
+  if (process.platform === "linux") return `/proc/self/fd/${handle.fd}`;
   throw new ArtifactError(
     "artifact_platform_unsupported",
     "Native file download requires descriptor-anchored directory operations on this platform.",
   );
 }
 
+async function prepareArtifactDestinationDirectory(
+  workspaceRoot: string,
+  parentParts: readonly string[],
+): Promise<ArtifactDestinationDirectory> {
+  if (process.platform === "win32") {
+    const { prepareWindowsArtifactDestinationDirectory } = await import(
+      "./artifact-destination-windows.js"
+    );
+
+    return prepareWindowsArtifactDestinationDirectory(workspaceRoot, parentParts);
+  }
+
+  if (process.platform === "darwin") {
+    const { prepareDarwinArtifactDestinationDirectory } = await import(
+      "./artifact-destination-darwin.js"
+    );
+
+    return prepareDarwinArtifactDestinationDirectory(workspaceRoot, parentParts);
+  }
+
+  return prepareLinuxArtifactDestinationDirectory(workspaceRoot, parentParts);
+}
+
 function normalizeArtifactDestination(value: string): ArtifactDestination {
+  if (process.platform === "win32") {
+    const parsed = parseSafeWindowsArtifactRelativePath(value);
+
+    if (!parsed) {
+      throw new ArtifactError(
+        "artifact_destination_invalid",
+        "Artifact destination must be a safe relative Windows file path inside the workspace.",
+      );
+    }
+
+    return {
+      path: parsed.path,
+      parentParts: parsed.parts.slice(0, -1),
+      name: parsed.name,
+    };
+  }
+
   const rawParts = value.split(sep);
+
   if (
     !value
     || value.includes("\u0000")
@@ -392,6 +430,7 @@ function normalizeArtifactDestination(value: string): ArtifactDestination {
   }
 
   const normalized = normalize(value);
+
   if (
     normalized === "."
     || normalized === ".."
@@ -405,6 +444,7 @@ function normalizeArtifactDestination(value: string): ArtifactDestination {
 
   const parts = normalized.split(sep);
   const name = parts.at(-1);
+
   if (!name || name === "." || name === "..") {
     throw new ArtifactError(
       "artifact_destination_invalid",
@@ -419,10 +459,16 @@ function normalizeArtifactDestination(value: string): ArtifactDestination {
   };
 }
 
-async function prepareDestinationDirectory(
-  rootHandle: FileHandle,
+async function prepareLinuxArtifactDestinationDirectory(
+  workspaceRoot: string,
   parentParts: readonly string[],
-): Promise<SecureDestinationDirectory> {
+): Promise<ArtifactDestinationDirectory> {
+  const rootHandle = await openDirectoryNoFollow(
+    workspaceRoot,
+    "artifact_workspace_unsafe",
+    "Selected workspace root is not a real directory.",
+  );
+
   const openedHandles: FileHandle[] = [];
   let parentHandle = rootHandle;
   let parentAnchor = descriptorDirectoryPath(rootHandle);
@@ -434,24 +480,28 @@ async function prepareDestinationDirectory(
         parentAnchor,
         part,
       );
+
       openedHandles.push(child);
       parentHandle = child;
       parentAnchor = descriptorDirectoryPath(child);
     }
 
-    return {
-      handle: parentHandle,
-      anchorPath: parentAnchor,
-      async close() {
+    return createPathArtifactDestinationDirectory(
+      parentAnchor,
+      async () => {
         for (const handle of openedHandles.reverse()) {
           await handle.close().catch(() => undefined);
         }
+
+        await rootHandle.close().catch(() => undefined);
       },
-    };
+    );
   } catch (error) {
     for (const handle of openedHandles.reverse()) {
       await handle.close().catch(() => undefined);
     }
+
+    await rootHandle.close().catch(() => undefined);
     throw error;
   }
 }
@@ -463,6 +513,7 @@ async function ensureWorkspaceChildDirectory(
 ): Promise<FileHandle> {
   await assertDirectoryHandle(parentHandle);
   const path = join(parentAnchor, name);
+
   try {
     await mkdir(path, { mode: 0o755 });
   } catch (error) {
@@ -477,18 +528,19 @@ async function ensureWorkspaceChildDirectory(
 }
 
 async function publishDestination(
-  directory: SecureDestinationDirectory,
-  partialPath: string,
+  directory: ArtifactDestinationDirectory,
+  partialName: string,
   filename: string,
-  writtenEntry: Awaited<ReturnType<FileHandle["stat"]>>,
-  handle: FileHandle,
-  publishLink: typeof link,
+  writtenEntry: Awaited<ReturnType<ArtifactFile["stat"]>>,
+  publishEntry: typeof defaultPublishEntry,
 ): Promise<void> {
-  await assertDirectoryHandle(directory.handle);
-  const candidate = join(directory.anchorPath, filename);
   try {
-    await publishLink(partialPath, candidate);
-    assertPublishedArtifactEntry(await lstat(candidate), writtenEntry);
+    await publishEntry(directory, partialName, filename);
+    assertSameArtifactEntry(
+      await directory.statRegularFile(filename),
+      writtenEntry,
+      "artifact_destination_publish_failed",
+    );
   } catch (error) {
     if (isNodeError(error) && error.code === "EEXIST") {
       throw new ArtifactError(
@@ -496,6 +548,7 @@ async function publishDestination(
         "Artifact destination already exists.",
       );
     }
+
     // Once the destination path exists, never unlink it during failure cleanup.
     // Another process may have replaced that path after publication, and a
     // path-based verification followed by unlink would introduce another race.
@@ -503,108 +556,73 @@ async function publishDestination(
   }
 }
 
-function assertPublishedArtifactEntry(
-  entry: Awaited<ReturnType<typeof lstat>>,
-  writtenEntry: Awaited<ReturnType<FileHandle["stat"]>>,
-): void {
-  if (
-    entry.isSymbolicLink()
-    || !entry.isFile()
-    || entry.dev !== writtenEntry.dev
-    || entry.ino !== writtenEntry.ino
-    || entry.size !== writtenEntry.size
-  ) {
-    throw new ArtifactError(
-      "artifact_destination_publish_failed",
-      "Published artifact did not match the verified download.",
-    );
-  }
+function defaultPublishEntry(
+  directory: ArtifactDestinationDirectory,
+  partialName: string,
+  filename: string,
+): Promise<void> {
+  return directory.link(partialName, filename);
 }
 
 async function cleanupStalePartials(
-  directory: SecureDestinationDirectory,
+  directory: ArtifactDestinationDirectory,
 ): Promise<void> {
-  await assertDirectoryHandle(directory.handle);
-  const entries = await readdir(directory.anchorPath, { withFileTypes: true });
+  const entries = await directory.listEntries();
   let inspected = 0;
   const cutoff = Date.now() - STALE_PARTIAL_AGE_MS;
-  for (const entry of entries) {
+
+  for (const name of entries) {
     if (inspected >= MAX_STALE_PARTIAL_CLEANUP) break;
+
     if (
-      !entry.name.startsWith(PARTIAL_PREFIX)
-      || !entry.name.endsWith(PARTIAL_SUFFIX)
+      !name.startsWith(PARTIAL_PREFIX)
+      || !name.endsWith(PARTIAL_SUFFIX)
     ) continue;
     inspected += 1;
 
-    const path = join(directory.anchorPath, entry.name);
-    const metadata = await lstatOrUndefined(path);
+    const metadata = await directory.statRegularFile(name);
+
     if (
       !metadata
-      || metadata.isSymbolicLink()
-      || !metadata.isFile()
       || metadata.mtimeMs >= cutoff
       || (process.getuid?.() !== undefined && metadata.uid !== process.getuid?.())
     ) continue;
-    await unlink(path).catch(() => undefined);
+    await directory.unlink(name).catch(() => undefined);
   }
 }
 
-async function writeAll(
-  handle: FileHandle,
-  buffer: Buffer,
-  position: number,
-): Promise<void> {
-  let offset = 0;
-  while (offset < buffer.length) {
-    const { bytesWritten } = await handle.write(
-      buffer,
-      offset,
-      buffer.length - offset,
-      position + offset,
-    );
-    if (bytesWritten <= 0) {
-      throw new ArtifactError(
-        "artifact_short_write",
-        "Native file was not fully written.",
-      );
-    }
-    offset += bytesWritten;
-  }
-}
-
-function incomingFileDownloadHostname(value: unknown): string | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+function incomingFileDownloadHostname(value: WireInput): string | undefined {
+  if (!isObjectValue(value) || value === null || Array.isArray(value)) {
     return undefined;
   }
-  const rawUrl = (value as Record<string, unknown>).download_url;
-  if (typeof rawUrl !== "string") return undefined;
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const rawUrl = (value as JsonObject).download_url;
+
+  if (!isJsonString(rawUrl)) return undefined;
+
   try {
     const hostname = new URL(rawUrl).hostname.toLowerCase();
+
     return hostname.length > 0 && hostname.length <= 253 ? hostname : undefined;
   } catch {
     return undefined;
   }
 }
 
-function incomingStreamChunk(value: unknown): Buffer {
+function incomingStreamChunk(value: WireInput): Buffer {
   if (Buffer.isBuffer(value)) return value;
-  if (typeof value === "string") return Buffer.from(value);
+
+  if (isJsonString(value)) return Buffer.from(value);
+
   if (value instanceof Uint8Array) {
     return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
   }
+
   throw new ArtifactError(
     "invalid_incoming_artifact_chunk",
     "Incoming artifact stream yielded a value that is not bytes or text.",
   );
-}
-
-async function lstatOrUndefined(path: string) {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") return undefined;
-    throw error;
-  }
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {

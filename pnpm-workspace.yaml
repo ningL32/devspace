@@ -1,5 +1,6 @@
 allowBuilds:
   '@google/genai': false
+  better-sqlite3: false
   esbuild: true
   koffi: true
   msgpackr-extract: false

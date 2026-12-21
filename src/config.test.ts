@@ -1,200 +1,183 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { loadConfig } from "./config.js";
-import { ensureDevspaceDefaultSkills, resolveSubagentsFlag } from "./user-config.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test, { type TestContext } from "node:test";
+import { loadAgentConfig, loadConfig } from "./config.js";
+import { writeDevspaceAuth, writeDevspaceConfig } from "./user-config.js";
 
-const emptyConfigDir = mkdtempSync(join(tmpdir(), "devspace-empty-config-test-"));
-const baseEnv = {
-  DEVSPACE_CONFIG_DIR: emptyConfigDir,
-  DEVSPACE_ALLOWED_ROOTS: process.cwd(),
-  DEVSPACE_OAUTH_OWNER_TOKEN: "test-owner-token-that-is-long-enough",
-};
+const ownerToken = "test-owner-token-that-is-long-enough";
 
-assert.equal(loadConfig(baseEnv).widgets, "full");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "changes" }).widgets, "changes");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "full" }).widgets, "full");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "off" }).widgets, "off");
-assert.equal(loadConfig(baseEnv).toolMode, "minimal");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "minimal" }).toolMode, "minimal");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "full" }).toolMode, "full");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "codex" }).toolMode, "codex");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_MINIMAL_TOOLS: "0" }).toolMode, "full");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_MINIMAL_TOOLS: "1" }).toolMode, "minimal");
-assert.equal(loadConfig(baseEnv).skillsEnabled, true);
-assert.equal(loadConfig(baseEnv).devspaceSkillsDir, join(emptyConfigDir, "skills"));
-assert.equal(loadConfig(baseEnv).devspaceAgentsDir, join(emptyConfigDir, "agents"));
-assert.equal(loadConfig(baseEnv).subagents, false);
-assert.equal(loadConfig(baseEnv).artifactsEnabled, false);
-assert.equal(loadConfig(baseEnv).artifactMaxFileBytes, 100 * 1024 * 1024);
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_ARTIFACTS: "1" }).artifactsEnabled, true);
-assert.equal(
-  loadConfig({ ...baseEnv, DEVSPACE_ARTIFACT_MAX_FILE_BYTES: "123" }).artifactMaxFileBytes,
-  123,
-);
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "0" }).skillsEnabled, false);
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "1" }).skillsEnabled, true);
-assert.equal(
-  loadConfig({ ...baseEnv, DEVSPACE_SUBAGENTS: "1" }).subagents,
-  true,
-);
-assert.equal(resolveSubagentsFlag({}, {}), undefined);
-assert.equal(resolveSubagentsFlag({ subagents: true }, {}), true);
-assert.equal(resolveSubagentsFlag({ subagents: true }, { DEVSPACE_SUBAGENTS: "0" }), false);
-assert.equal(resolveSubagentsFlag({}, { DEVSPACE_SUBAGENTS: "1" }), true);
+function tempConfigDir(t: TestContext, prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-const seededConfigDir = mkdtempSync(join(tmpdir(), "devspace-seeded-skills-test-"));
-const seededSkillPaths = ensureDevspaceDefaultSkills({ DEVSPACE_CONFIG_DIR: seededConfigDir });
-assert.deepEqual(seededSkillPaths, [join(seededConfigDir, "skills", "subagent-delegation", "SKILL.md")]);
-assert.equal(existsSync(seededSkillPaths[0]), true);
-assert.match(readFileSync(seededSkillPaths[0], "utf8"), /name: subagent-delegation/);
-assert.deepEqual(ensureDevspaceDefaultSkills({ DEVSPACE_CONFIG_DIR: seededConfigDir }), []);
+  return dir;
+}
 
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "invalid" }),
-  /Invalid DEVSPACE_WIDGETS: invalid/,
-);
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "minimal" }),
-  /Invalid DEVSPACE_WIDGETS: minimal/,
-);
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "write-only" }),
-  /Invalid DEVSPACE_WIDGETS: write-only/,
-);
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "invalid" }),
-  /Invalid DEVSPACE_TOOL_MODE: invalid/,
-);
+function serverConfigDir(t: TestContext) {
+  const configDir = tempConfigDir(t, "devspace-config-test-");
 
-assert.deepEqual(loadConfig(baseEnv).logging, {
-  level: "info",
-  format: "json",
-  requests: true,
-  assets: false,
-  toolCalls: true,
-  shellCommands: false,
-  trustProxy: false,
+  return { configDir, env: { DEVSPACE_CONFIG_DIR: configDir, DEVSPACE_OAUTH_OWNER_TOKEN: ownerToken } };
+}
+
+// Defaults are a security boundary: loopback only, nothing proxied, privacy-sensitive logging off.
+test("an empty config dir loads secure-by-default server config", (t) => {
+  const { env } = serverConfigDir(t);
+  const defaults = loadConfig(env);
+  assert.equal(defaults.host, "127.0.0.1");
+  assert.deepEqual(defaults.allowedRoots, [process.cwd()]);
+  assert.deepEqual(defaults.allowedHosts, ["localhost", "127.0.0.1", "::1"]);
+  assert.equal(defaults.experimentalCodeMode, false);
+  assert.equal(defaults.artifactsEnabled, false);
+  assert.equal(defaults.subagents.enabled, false);
+  assert.deepEqual(defaults.oauth.allowedResourceUrls, []);
+  assert.deepEqual(defaults.oauth.allowedRedirectHosts, ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"]);
+  assert.equal(defaults.oauth.refreshTokenGraceSeconds, 0);
+  assert.equal(defaults.logging.shellCommands, false);
+  assert.equal(defaults.logging.trustProxy, false);
 });
 
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_LEVEL: "silent" }).logging.level, "silent");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_LEVEL: "error" }).logging.level, "error");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_LEVEL: "warn" }).logging.level, "warn");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_LEVEL: "info" }).logging.level, "info");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_LEVEL: "debug" }).logging.level, "debug");
+test("DEVSPACE_EXPERIMENTAL_CODE_MODE toggles experimental code mode", (t) => {
+  const { env } = serverConfigDir(t);
+  assert.equal(loadConfig({ ...env, DEVSPACE_EXPERIMENTAL_CODE_MODE: "1" }).experimentalCodeMode, true);
+  assert.equal(loadConfig({ ...env, DEVSPACE_EXPERIMENTAL_CODE_MODE: "0" }).experimentalCodeMode, false);
+});
 
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_FORMAT: "json" }).logging.format, "json");
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_FORMAT: "pretty" }).logging.format, "pretty");
+test("the config file and persisted auth configure the server, and the env owner token wins", (t) => {
+  const { configDir, env } = serverConfigDir(t);
+  writeDevspaceConfig({
+    configVersion: 1,
+    server: {
+      host: "0.0.0.0",
+      port: 8787,
+      publicBaseUrl: "https://devspace.example.com/",
+      allowedHosts: ["example.internal"],
+      trustProxy: true,
+    },
+    workspaces: {
+      allowedRoots: ["~/work"],
+      worktreeRoot: "~/trees",
+    },
+    storage: { stateDir: "~/state" },
+    tools: { mode: "claude" },
+    ui: { enabled: false },
+    artifacts: { enabled: true, maxFileBytes: 321 },
+    skills: { enabled: false, paths: ["~/skills"], agentDir: "~/agent" },
+    subagents: {
+      enabled: true,
+      instructions: "preload",
+      providers: [{ id: "codex", enabled: true }],
+    },
+    logging: {
+      level: "debug",
+      format: "pretty",
+      requests: false,
+      assets: true,
+      toolCalls: false,
+      shellCommands: true,
+    },
+    oauth: {
+      accessTokenTtlSeconds: 120,
+      refreshTokenTtlSeconds: 240,
+      refreshTokenGraceSeconds: 60,
+      scopes: ["devspace", "admin"],
+      allowedResourceUrls: ["https://tunnel.example.com/v1/mcp/tunnel_123"],
+      allowedRedirectHosts: ["chatgpt.com", "example.com"],
+    },
+  }, env);
+  writeDevspaceAuth({ ownerToken: "persisted-owner-token-long-enough" }, env);
 
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_REQUESTS: "0" }).logging.requests, false);
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_ASSETS: "1" }).logging.assets, true);
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_TOOL_CALLS: "0" }).logging.toolCalls, false);
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_LOG_SHELL_COMMANDS: "1" }).logging.shellCommands, true);
-assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TRUST_PROXY: "1" }).logging.trustProxy, true);
+  const configured = loadConfig({ DEVSPACE_CONFIG_DIR: configDir });
+  assert.equal(configured.configDir, configDir);
+  assert.equal(configured.host, "0.0.0.0");
+  assert.equal(configured.port, 8787);
+  assert.equal(configured.publicBaseUrl, "https://devspace.example.com");
+  assert.deepEqual(configured.allowedRoots, [resolve(homedir(), "work")]);
+  assert.deepEqual(configured.allowedHosts, [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "devspace.example.com",
+    "example.internal",
+  ]);
+  assert.equal(configured.toolSurfaceOverride, "claude");
+  assert.equal(configured.uiEnabled, false);
+  assert.equal(configured.stateDir, resolve(homedir(), "state"));
+  assert.equal(configured.worktreeRoot, resolve(homedir(), "trees"));
+  assert.equal(configured.artifactsEnabled, true);
+  assert.equal(configured.artifactMaxFileBytes, 321);
+  assert.equal(configured.skillsEnabled, false);
+  assert.deepEqual(configured.skillPaths, ["~/skills"]);
+  assert.equal(configured.agentDir, resolve(homedir(), "agent"));
+  assert.equal(configured.subagents.enabled, true);
+  assert.equal(configured.subagents.instructions, "preload");
+  assert.equal(configured.oauth.ownerToken, "persisted-owner-token-long-enough");
+  assert.equal(configured.oauth.accessTokenTtlSeconds, 120);
+  assert.equal(configured.oauth.refreshTokenGraceSeconds, 60);
+  assert.deepEqual(configured.oauth.scopes, ["devspace", "admin"]);
+  assert.deepEqual(configured.oauth.allowedResourceUrls, [
+    "https://tunnel.example.com/v1/mcp/tunnel_123",
+  ]);
+  assert.deepEqual(configured.logging, {
+    level: "debug",
+    format: "pretty",
+    requests: false,
+    assets: true,
+    toolCalls: false,
+    shellCommands: true,
+    trustProxy: true,
+  });
 
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_LOG_LEVEL: "trace" }),
-  /Invalid DEVSPACE_LOG_LEVEL: trace/,
-);
+  assert.equal(loadConfig(env).oauth.ownerToken, env.DEVSPACE_OAUTH_OWNER_TOKEN);
+});
 
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_LOG_FORMAT: "color" }),
-  /Invalid DEVSPACE_LOG_FORMAT: color/,
-);
+test("server.trustProxy accepts loopback and rejects unsupported presets", (t) => {
+  const { env } = serverConfigDir(t);
+  writeDevspaceConfig({ configVersion: 1, server: { trustProxy: "loopback" } }, env);
+  assert.equal(loadConfig(env).logging.trustProxy, "loopback");
+  assert.throws(
+    // SAFETY: The surrounding checks or construction already match this type.
+    () => writeDevspaceConfig({ configVersion: 1, server: { trustProxy: "uniquelocal" as never } }, env),
+    /trustProxy/,
+  );
+});
 
-assert.equal(loadConfig(baseEnv).oauth.ownerToken, "test-owner-token-that-is-long-enough");
-assert.deepEqual(loadConfig(baseEnv).oauth.scopes, ["devspace"]);
-assert.deepEqual(loadConfig(baseEnv).oauth.allowedRedirectHosts, [
-  "chatgpt.com",
-  "localhost",
-  "127.0.0.1",
-]);
-assert.equal(loadConfig(baseEnv).oauth.accessTokenTtlSeconds, 3600);
-assert.equal(loadConfig(baseEnv).oauth.refreshTokenTtlSeconds, 2592000);
+test("a config file that omits subagents disables them for the server but not for agent commands", (t) => {
+  const unconfiguredDir = tempConfigDir(t, "devspace-config-unconfigured-test-");
+  const serverEnv = { DEVSPACE_CONFIG_DIR: unconfiguredDir, DEVSPACE_OAUTH_OWNER_TOKEN: "test-owner-token-that-is-long-enough" };
+  writeDevspaceConfig({ configVersion: 1 }, serverEnv);
+  assert.equal(loadConfig(serverEnv).subagents.enabled, false);
+  assert.equal(loadAgentConfig(serverEnv).subagents.enabled, true, "a config file that omits subagents stays unconfigured");
+});
 
-assert.deepEqual(
-  loadConfig({ ...baseEnv, DEVSPACE_OAUTH_SCOPES: "devspace,admin" }).oauth.scopes,
-  ["devspace", "admin"],
-);
-assert.deepEqual(
-  loadConfig({ ...baseEnv, DEVSPACE_OAUTH_ALLOWED_REDIRECT_HOSTS: "chatgpt.com,example.com" }).oauth
-    .allowedRedirectHosts,
-  ["chatgpt.com", "example.com"],
-);
-assert.equal(
-  loadConfig({ ...baseEnv, DEVSPACE_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "120" }).oauth
-    .accessTokenTtlSeconds,
-  120,
-);
-assert.equal(
-  loadConfig({ ...baseEnv, DEVSPACE_OAUTH_REFRESH_TOKEN_TTL_SECONDS: "240" }).oauth
-    .refreshTokenTtlSeconds,
-  240,
-);
+test("the server requires an OAuth owner token", (t) => {
+  const missingAuthDir = tempConfigDir(t, "devspace-config-no-auth-test-");
+  assert.throws(
+    () => loadConfig({ DEVSPACE_CONFIG_DIR: missingAuthDir }),
+    /OAuth owner token is required/,
+  );
+});
 
-assert.throws(
-  () => loadConfig({ DEVSPACE_CONFIG_DIR: emptyConfigDir, DEVSPACE_ALLOWED_ROOTS: process.cwd() }),
-  /DEVSPACE_OAUTH_OWNER_TOKEN is required/,
-);
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_OAUTH_OWNER_TOKEN: "too-short" }),
-  /DEVSPACE_OAUTH_OWNER_TOKEN must be at least 16 characters long/,
-);
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "0" }),
-  /Invalid DEVSPACE_OAUTH_ACCESS_TOKEN_TTL_SECONDS: 0/,
-);
-assert.throws(
-  () => loadConfig({ ...baseEnv, DEVSPACE_ARTIFACT_MAX_FILE_BYTES: "0" }),
-  /Invalid DEVSPACE_ARTIFACT_MAX_FILE_BYTES: 0/,
-);
+// Agent commands need no server setup. Without a subagents key every built-in provider is on.
+test("agent commands enable every built-in provider without a subagents key", (t) => {
+  const missingAuthDir = tempConfigDir(t, "devspace-config-no-auth-test-");
+  const implicit = loadAgentConfig({ DEVSPACE_CONFIG_DIR: missingAuthDir }).subagents;
+  assert.equal(implicit.enabled, true);
+  assert.deepEqual(
+    implicit.providers.map((provider) => provider.id),
+    ["codex", "claude", "opencode", "pi", "cursor", "copilot", "grok"],
+  );
+  assert.ok(implicit.providers.every((provider) => provider.enabled));
+});
 
-assert.equal(loadConfig(baseEnv).publicBaseUrl, "http://127.0.0.1:7676");
-assert.deepEqual(loadConfig(baseEnv).allowedHosts, ["localhost", "127.0.0.1", "::1"]);
-
-assert.equal(
-  loadConfig({ ...baseEnv, DEVSPACE_PUBLIC_BASE_URL: "https://abc.trycloudflare.com/" }).publicBaseUrl,
-  "https://abc.trycloudflare.com",
-);
-assert.deepEqual(
-  loadConfig({ ...baseEnv, DEVSPACE_PUBLIC_BASE_URL: "https://abc.trycloudflare.com/" }).allowedHosts,
-  ["localhost", "127.0.0.1", "::1", "abc.trycloudflare.com"],
-);
-assert.deepEqual(
-  loadConfig({ ...baseEnv, DEVSPACE_ALLOWED_HOSTS: "*" }).allowedHosts,
-  ["*"],
-);
-
-const configDir = mkdtempSync(join(tmpdir(), "devspace-config-test-"));
-writeFileSync(
-  join(configDir, "config.json"),
-  JSON.stringify({
-    port: 8787,
-    allowedRoots: [process.cwd()],
-    publicBaseUrl: "https://devspace.example.com",
-    subagents: true,
-    artifactsEnabled: true,
-    artifactMaxFileBytes: 321,
-  }),
-);
-writeFileSync(
-  join(configDir, "auth.json"),
-  JSON.stringify({
-    ownerToken: "persisted-owner-token-long-enough",
-  }),
-);
-
-const fileConfig = loadConfig({ DEVSPACE_CONFIG_DIR: configDir });
-assert.equal(fileConfig.port, 8787);
-assert.equal(fileConfig.oauth.ownerToken, "persisted-owner-token-long-enough");
-assert.equal(fileConfig.publicBaseUrl, "https://devspace.example.com");
-assert.equal(fileConfig.subagents, true);
-assert.equal(fileConfig.artifactsEnabled, true);
-assert.equal(fileConfig.artifactMaxFileBytes, 321);
-assert.deepEqual(fileConfig.allowedHosts, [
-  "localhost",
-  "127.0.0.1",
-  "::1",
-  "devspace.example.com",
-]);
+// An explicit subagents config wins, including enabled: false; the server never opts in implicitly.
+test("an explicit subagents config wins for agent commands", (t) => {
+  const missingAuthDir = tempConfigDir(t, "devspace-config-no-auth-test-");
+  writeDevspaceConfig({
+    configVersion: 1,
+    subagents: { enabled: false, instructions: "on-demand", providers: [] },
+  }, { DEVSPACE_CONFIG_DIR: missingAuthDir });
+  assert.equal(loadAgentConfig({ DEVSPACE_CONFIG_DIR: missingAuthDir }).subagents.enabled, false);
+});
