@@ -1,40 +1,31 @@
-import type { WireInput } from "./json-value.js";
 import { randomBytes } from "node:crypto";
 import {
   existsSync,
-  linkSync,
   mkdirSync,
   readFileSync,
-  renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import {
-  applyEdits,
-  modify,
-  parse,
-  printParseErrorCode,
-  type ParseError,
-} from "jsonc-parser";
-import * as z from "zod/v4";
-import {
-  defaultDevspaceConfig,
-  devspaceConfigSchema,
-  type DevspaceConfig,
-  type DevspaceConfigInput,
-} from "./config-schema.js";
-import { migrateLegacyConfig } from "./config-migration.js";
+import { dirname, join, resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
 
-const devspaceAuthConfigSchema = z.object({
-  ownerToken: z.string().optional(),
-}).passthrough();
+export interface DevspaceUserConfig {
+  host?: string;
+  port?: number;
+  allowedRoots?: string[];
+  publicBaseUrl?: string | null;
+  allowedHosts?: string[];
+  stateDir?: string;
+  worktreeRoot?: string;
+  artifactsEnabled?: boolean;
+  artifactMaxFileBytes?: number;
+  agentDir?: string;
+  subagents?: boolean;
+}
 
-export type DevspaceUserConfig = DevspaceConfig;
-
-export type DevspaceAuthConfig = z.infer<typeof devspaceAuthConfigSchema>;
+export interface DevspaceAuthConfig {
+  ownerToken?: string;
+}
 
 export interface DevspaceFiles {
   dir: string;
@@ -42,14 +33,8 @@ export interface DevspaceFiles {
   authPath: string;
   configExists: boolean;
   authExists: boolean;
-  config: DevspaceConfig;
+  config: DevspaceUserConfig;
   auth: DevspaceAuthConfig;
-  migratedLegacyConfig: boolean;
-}
-
-export interface DevspaceConfigEdit {
-  path: (string | number)[];
-  value: unknown;
 }
 
 export function devspaceConfigDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -57,15 +42,7 @@ export function devspaceConfigDir(env: NodeJS.ProcessEnv = process.env): string 
 }
 
 export function devspaceConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(devspaceConfigDir(env), "config.jsonc");
-}
-
-export function devspaceLegacyConfigPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(devspaceConfigDir(env), "config.json");
-}
-
-export function devspaceLegacyConfigBackupPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(devspaceConfigDir(env), "config.json.v1.0.bak");
 }
 
 export function devspaceAuthPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -82,14 +59,8 @@ export function devspaceAgentsDir(env: NodeJS.ProcessEnv = process.env): string 
 
 export function loadDevspaceFiles(env: NodeJS.ProcessEnv = process.env): DevspaceFiles {
   const dir = devspaceConfigDir(env);
-  const configPath = devspaceConfigPath(env);
-  const legacyConfigPath = devspaceLegacyConfigPath(env);
-  const authPath = devspaceAuthPath(env);
-
-  const migratedLegacyConfig = !existsSync(configPath) && existsSync(legacyConfigPath)
-    ? migrateLegacyConfigFile(legacyConfigPath, configPath, devspaceLegacyConfigBackupPath(env))
-    : false;
-
+  const configPath = join(dir, "config.json");
+  const authPath = join(dir, "auth.json");
   const configExists = existsSync(configPath);
   const authExists = existsSync(authPath);
 
@@ -99,52 +70,19 @@ export function loadDevspaceFiles(env: NodeJS.ProcessEnv = process.env): Devspac
     authPath,
     configExists,
     authExists,
-    config: configExists ? readJsoncConfig(configPath) : defaultDevspaceConfig(),
-    auth: authExists ? readJsonFile(authPath, devspaceAuthConfigSchema) : {},
-    migratedLegacyConfig,
+    config: configExists ? readJsonFile<DevspaceUserConfig>(configPath) : {},
+    auth: authExists ? readJsonFile<DevspaceAuthConfig>(authPath) : {},
   };
 }
 
 export function writeDevspaceConfig(
-  config: DevspaceConfigInput,
+  config: DevspaceUserConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const filePath = devspaceConfigPath(env);
-  const parsed = devspaceConfigSchema.parse(config);
-  atomicWrite(filePath, serializeConfig(parsed), 0o600);
-
+  mkdirSync(devspaceConfigDir(env), { recursive: true });
+  writeJsonFile(filePath, config, 0o600);
   return filePath;
-}
-
-export function setDevspaceConfigValue(
-  path: (string | number)[],
-  value: WireInput,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  return setDevspaceConfigValues([{ path, value }], env);
-}
-
-export function setDevspaceConfigValues(
-  edits: DevspaceConfigEdit[],
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const files = loadDevspaceFiles(env);
-
-  const source = files.configExists
-    ? readFileSync(files.configPath, "utf8")
-    : serializeConfig(files.config);
-
-  const updated = edits.reduce(
-    (document, edit) => applyEdits(document, modify(document, edit.path, edit.value, {
-      formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" },
-    })),
-    source,
-  );
-
-  parseJsoncConfig(updated, files.configPath);
-  atomicWrite(files.configPath, updated.endsWith("\n") ? updated : `${updated}\n`, 0o600);
-
-  return files.configPath;
 }
 
 export function writeDevspaceAuth(
@@ -153,8 +91,7 @@ export function writeDevspaceAuth(
 ): string {
   const filePath = devspaceAuthPath(env);
   mkdirSync(devspaceConfigDir(env), { recursive: true });
-  writeJsonFile(filePath, devspaceAuthConfigSchema.parse(auth), 0o600);
-
+  writeJsonFile(filePath, auth, 0o600);
   return filePath;
 }
 
@@ -162,133 +99,33 @@ export function generateOwnerToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-function migrateLegacyConfigFile(
-  legacyPath: string,
-  configPath: string,
-  backupPath: string,
-): boolean {
-  if (existsSync(backupPath)) {
-    throw new Error(
-      `Unable to migrate ${legacyPath}: backup already exists at ${backupPath}. `
-      + `Move ${backupPath} out of the way, then run DevSpace again.`,
-    );
-  }
+export function ensureDevspaceDefaultSkills(env: NodeJS.ProcessEnv = process.env): string[] {
+  const targetPath = join(devspaceSkillsDir(env), "subagent-delegation", "SKILL.md");
+  if (existsSync(targetPath)) return [];
 
-  let migrated: DevspaceConfig;
+  const sourcePath = new URL("../skills/subagent-delegation/SKILL.md", import.meta.url);
+  mkdirSync(dirname(targetPath), { recursive: true });
+  writeFileSync(targetPath, readFileSync(sourcePath, "utf8"), { mode: 0o644 });
+  return [targetPath];
+}
 
+export function resolveSubagentsFlag(
+  config: Pick<DevspaceUserConfig, "subagents">,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean | undefined {
+  if (env.DEVSPACE_SUBAGENTS === undefined) return config.subagents;
+  return ["1", "true", "yes", "on"].includes(env.DEVSPACE_SUBAGENTS.toLowerCase());
+}
+
+function readJsonFile<T>(filePath: string): T {
   try {
-    // SAFETY: The surrounding checks or construction already match this type.
-    migrated = migrateLegacyConfig(JSON.parse(readFileSync(legacyPath, "utf8")) as unknown);
+    return JSON.parse(readFileSync(filePath, "utf8")) as T;
   } catch (error) {
-    throw fileError("migrate", legacyPath, error);
-  }
-
-  const temporaryPath = temporaryFilePath(configPath);
-  let published = false;
-
-  try {
-    mkdirSync(dirname(configPath), { recursive: true });
-    writeFileSync(temporaryPath, serializeConfig(migrated), { mode: 0o600, flag: "wx" });
-    readJsoncConfig(temporaryPath);
-
-    try {
-      // A hard link publishes the complete temporary file atomically without
-      // replacing config.jsonc if another first-start process won the race.
-      linkSync(temporaryPath, configPath);
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "EEXIST") throw error;
-      readJsoncConfig(configPath);
-
-      return false;
-    }
-
-    published = true;
-    renameSync(legacyPath, backupPath);
-  } catch (error) {
-    if (published && existsSync(legacyPath)) {
-      rmSync(configPath, { force: true });
-    }
-
-    throw fileError("migrate", legacyPath, error);
-  } finally {
-    rmSync(temporaryPath, { force: true });
-  }
-
-  return true;
-}
-
-function readJsoncConfig(filePath: string): DevspaceConfig {
-  try {
-    return parseJsoncConfig(readFileSync(filePath, "utf8"), filePath);
-  } catch (error) {
-    if (error instanceof DevspaceConfigFileError) throw error;
-    throw fileError("read", filePath, error);
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Unable to read ${filePath}: ${reason}`);
   }
 }
 
-function parseJsoncConfig(source: string, filePath: string): DevspaceConfig {
-  const errors: ParseError[] = [];
-  const value = parse(source, errors, { allowTrailingComma: true });
-
-  if (errors.length > 0) {
-    const first = errors[0]!;
-    throw new DevspaceConfigFileError(
-      `Unable to read ${filePath}: ${printParseErrorCode(first.error)} at offset ${first.offset}`,
-    );
-  }
-
-  try {
-    return devspaceConfigSchema.parse(value);
-  } catch (error) {
-    throw fileError("read", filePath, error);
-  }
+function writeJsonFile(filePath: string, value: unknown, mode: number): void {
+  writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n", { mode });
 }
-
-function serializeConfig(config: DevspaceConfig): string {
-  return `${JSON.stringify(config, null, 2)}\n`;
-}
-
-function atomicWrite(filePath: string, source: string, mode: number): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const temporaryPath = temporaryFilePath(filePath);
-
-  try {
-    writeFileSync(temporaryPath, source, { mode, flag: "wx" });
-    renameSync(temporaryPath, filePath);
-  } catch (error) {
-    rmSync(temporaryPath, { force: true });
-    throw error;
-  }
-}
-
-function temporaryFilePath(filePath: string): string {
-  return join(
-    dirname(filePath),
-    `.${basename(filePath)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
-  );
-}
-
-function readJsonFile<T>(filePath: string, schema: z.ZodType<T>): T {
-  try {
-    // SAFETY: The surrounding checks or construction already match this type.
-    return schema.parse(JSON.parse(readFileSync(filePath, "utf8")) as unknown);
-  } catch (error) {
-    throw fileError("read", filePath, error);
-  }
-}
-
-function writeJsonFile(filePath: string, value: WireInput, mode: number): void {
-  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode });
-}
-
-function fileError(action: "read" | "migrate", filePath: string, error: WireInput): Error {
-  const reason = error instanceof Error ? error.message : String(error);
-
-  return new DevspaceConfigFileError(`Unable to ${action} ${filePath}: ${reason}`);
-}
-
-function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error;
-}
-
-class DevspaceConfigFileError extends Error {}

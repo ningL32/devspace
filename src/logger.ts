@@ -1,12 +1,7 @@
-import { isJsonString } from "./json-value.js";
-import type { JsonObject, WireInput } from "./json-value.js";
 import type { Request } from "express";
 
 export type LogLevel = "silent" | "error" | "warn" | "info" | "debug";
-
 export type LogFormat = "json" | "pretty";
-
-export type TrustProxyMode = boolean | "loopback";
 
 export interface LoggingConfig {
   level: LogLevel;
@@ -15,10 +10,10 @@ export interface LoggingConfig {
   assets: boolean;
   toolCalls: boolean;
   shellCommands: boolean;
-  trustProxy: TrustProxyMode;
+  trustProxy: boolean;
 }
 
-type LogFields = JsonObject;
+type LogFields = Record<string, unknown>;
 
 const LEVEL_WEIGHT: Record<LogLevel, number> = {
   silent: 0,
@@ -48,7 +43,6 @@ export function logEvent(
   };
 
   const line = config.format === "pretty" ? formatPretty(entry) : JSON.stringify(entry);
-
   if (level === "error") {
     console.error(line);
   } else if (level === "warn") {
@@ -58,16 +52,12 @@ export function logEvent(
   }
 }
 
-export function requestIp(req: Request, trustProxy: TrustProxyMode): string | undefined {
-  // "loopback" lets Express resolve req.ip from hops appended by a local proxy;
-  // the raw headers here would return client-supplied values.
-  if (trustProxy === true) {
+export function requestIp(req: Request, trustProxy: boolean): string | undefined {
+  if (trustProxy) {
     const cfConnectingIp = firstHeaderValue(req.header("cf-connecting-ip"));
-
     if (cfConnectingIp) return cfConnectingIp;
 
     const forwardedFor = firstHeaderValue(req.header("x-forwarded-for"));
-
     if (forwardedFor) return forwardedFor;
   }
 
@@ -78,9 +68,12 @@ export function requestPath(req: Request): string {
   return req.path || req.url.split("?")[0] || req.url;
 }
 
+export function sessionIdPrefix(sessionId: string | undefined): string | undefined {
+  return sessionId ? sessionId.slice(0, 8) : undefined;
+}
+
 export function commandPreview(command: string): string {
   const normalized = command.replace(/\s+/g, " ").trim();
-
   return normalized.length > 120 ? `${normalized.slice(0, 117)}...` : normalized;
 }
 
@@ -92,7 +85,6 @@ function formatPretty(entry: LogFields): string {
   const ts = String(entry.ts);
   const level = String(entry.level).toUpperCase();
   const event = String(entry.event);
-
   const rest = Object.entries(entry)
     .filter(([key, value]) => !["ts", "level", "event"].includes(key) && value !== undefined)
     .map(([key, value]) => `${key}=${formatPrettyValue(value)}`)
@@ -101,8 +93,7 @@ function formatPretty(entry: LogFields): string {
   return rest ? `${ts} ${level} ${event} ${rest}` : `${ts} ${level} ${event}`;
 }
 
-function formatPrettyValue(value: WireInput): string {
-  if (isJsonString(value)) return JSON.stringify(value);
-
+function formatPrettyValue(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
   return JSON.stringify(value);
 }

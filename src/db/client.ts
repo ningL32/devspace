@@ -1,11 +1,11 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { drizzle } from "drizzle-orm/node-sqlite";
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import * as schema from "./schema.js";
 import { migrateDatabase } from "./migrations.js";
-import { openSqlite, type SqliteDatabase } from "./sqlite.js";
 
-export { transaction, type SqliteDatabase } from "./sqlite.js";
-
+export type SqliteDatabase = Database.Database;
 export type AppDatabase = ReturnType<typeof createDrizzleDatabase>;
 
 export interface DatabaseHandle {
@@ -22,14 +22,12 @@ export function openDatabase(stateDir: string): DatabaseHandle {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   chmodSync(stateDir, 0o700);
   const path = databasePath(stateDir);
-  const sqlite = openSqlite(path);
+  const sqlite = new Database(path);
   chmodSync(path, 0o600);
-  sqlite.exec(`
-    pragma journal_mode = WAL;
-    pragma synchronous = NORMAL;
-    pragma busy_timeout = 5000;
-    pragma foreign_keys = ON;
-  `);
+  sqlite.pragma("journal_mode = WAL");
+  sqlite.pragma("synchronous = NORMAL");
+  sqlite.pragma("busy_timeout = 5000");
+  sqlite.pragma("foreign_keys = ON");
   migrateDatabase(sqlite);
 
   return {
@@ -40,5 +38,5 @@ export function openDatabase(stateDir: string): DatabaseHandle {
 }
 
 function createDrizzleDatabase(sqlite: SqliteDatabase) {
-  return drizzle({ client: sqlite });
+  return drizzle(sqlite, { schema });
 }

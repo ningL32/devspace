@@ -12,8 +12,7 @@ export interface GitCommandResult {
 export interface GitEligibility {
   ok: boolean;
   gitRoot?: string;
-  hasHead?: boolean;
-  reason?: "not_git";
+  reason?: "not_git" | "no_head";
   message?: string;
 }
 
@@ -43,39 +42,21 @@ export async function getGitEligibility(cwd: string): Promise<GitEligibility> {
   }
 
   const gitRoot = (await git(cwd, ["rev-parse", "--show-toplevel"])).stdout.trim();
-
   try {
     await git(gitRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-  } catch (error) {
-    let headRef: string;
-
-    try {
-      headRef = (await git(gitRoot, ["symbolic-ref", "--quiet", "HEAD"])).stdout.trim();
-    } catch {
-      throw error;
-    }
-
-    const existingHeadRef = (await git(gitRoot, [
-      "for-each-ref",
-      "--format=%(refname)",
-      "--count=1",
-      headRef,
-    ])).stdout.trim();
-
-    if (existingHeadRef) throw error;
-
+  } catch {
     return {
-      ok: true,
+      ok: false,
       gitRoot,
-      hasHead: false,
+      reason: "no_head",
+      message: "repository has no HEAD commit",
     };
   }
 
-  return { ok: true, gitRoot, hasHead: true };
+  return { ok: true, gitRoot };
 }
 
 export function safeWorkspaceRefSegment(workspaceId: string): string {
   const safe = workspaceId.replace(/[^A-Za-z0-9._-]/g, "-");
-
   return safe.length > 0 ? safe : createHash("sha256").update(workspaceId).digest("hex").slice(0, 16);
 }

@@ -1,157 +1,151 @@
-import { resolveExecutableCommand } from "./local-agent-command.js";
-import { acpFlavorCommand, resolveAcpCommand } from "./local-agent-acp.js";
-import { resolvePiCommand } from "./local-agent-pi.js";
-import { resolveOpenCodeCommand } from "./local-agent-opencode-version.js";
+import { spawnSync } from "node:child_process";
+import { delimiter, resolve } from "node:path";
+import { removeDevspaceNodeModulesBinFromPath } from "./local-agent-path.js";
 import {
-  localAgentProviderEnvironment,
-  subagentAcpFlavor,
-  subagentProviderConfig,
-  type SubagentsConfig,
-} from "./local-agent-config.js";
-import {
-  defaultDriverForProviderId,
-  LOCAL_AGENT_DEFAULT_PROVIDER_IDS,
-  type LocalAgentDriverKind,
-  type LocalAgentProviderInstanceId,
-} from "./local-agent-provider.js";
+  LOCAL_AGENT_PROVIDERS,
+  type LocalAgentProvider,
+} from "./local-agent-profiles.js";
 
 export interface LocalAgentProviderAvailability {
-  name: LocalAgentProviderInstanceId;
+  name: LocalAgentProvider;
   available: boolean;
   reason?: string;
-  note?: string;
 }
 
 export function getLocalAgentProviderAvailabilitySnapshot(
   env: NodeJS.ProcessEnv = process.env,
-  config?: SubagentsConfig,
 ): LocalAgentProviderAvailability[] {
-  const configured = new Map(config?.providers.map((provider) => [provider.id, provider]) ?? []);
-  const defaultIds = new Set<string>(LOCAL_AGENT_DEFAULT_PROVIDER_IDS);
-
-  const instances = [
-    ...LOCAL_AGENT_DEFAULT_PROVIDER_IDS.map((id) => configured.get(id) ?? { id, driver: defaultDriverForProviderId(id)! }),
-    ...(config?.providers.filter((provider) => !defaultIds.has(provider.id)) ?? []),
-  ];
-
-  return instances.map((instance) => checkLocalAgentProviderAvailability(
-    instance.id,
-    instance.driver,
-    env,
-    config,
-  ));
+  return LOCAL_AGENT_PROVIDERS.map((provider) => checkLocalAgentProviderAvailability(provider, env));
 }
 
-function checkLocalAgentProviderAvailability(
-  providerInstanceId: LocalAgentProviderInstanceId,
-  driver: LocalAgentDriverKind,
+export function checkLocalAgentProviderAvailability(
+  provider: LocalAgentProvider,
   env: NodeJS.ProcessEnv = process.env,
-  config?: SubagentsConfig,
 ): LocalAgentProviderAvailability {
-  const providerEnv = config ? localAgentProviderEnvironment(config, providerInstanceId, env) : env;
-
-  switch (driver) {
+  switch (provider) {
     case "codex":
-      return codexAvailability(providerInstanceId, providerEnv);
+      return packageAvailability(provider, "@openai/codex-sdk");
     case "claude":
-      return providerEnv.CLAUDE_COMMAND
-        ? commandAvailability(providerInstanceId, providerEnv.CLAUDE_COMMAND, providerEnv)
-        : packageAvailability(providerInstanceId, "@anthropic-ai/claude-agent-sdk");
+      return packageAvailability(provider, "@anthropic-ai/claude-agent-sdk");
     case "opencode":
-      return commandAvailability(providerInstanceId, resolveOpenCodeCommand(providerEnv), providerEnv);
+      return packageAvailability(provider, "@opencode-ai/sdk/v2");
     case "pi":
-      // Same resolution as the runtime: PI_COMMAND, then `pi` on PATH, then the bundled package.
-      try {
-        resolvePiCommand(providerEnv);
-
-        return { name: providerInstanceId, available: true };
-      } catch (cause) {
-        return {
-          name: providerInstanceId,
-          available: false,
-          reason: cause instanceof Error ? cause.message : "Pi executable not found",
-        };
-      }
-
-    case "acp": {
-      // Resolve exactly as the driver does, so preflight and startup agree on the executable.
-      const configured = config ? subagentProviderConfig(config, providerInstanceId) : undefined;
-      const flavor = subagentAcpFlavor({ id: providerInstanceId, config: configured?.config });
-
-      if (resolveAcpCommand(flavor ?? "generic", providerEnv, configured?.command)) {
-        return { name: providerInstanceId, available: true };
-      }
-
-      return {
-        name: providerInstanceId,
-        available: false,
-        reason: configured?.command
-          ? `${configured.command} executable not found`
-          : flavor
-            ? `${acpFlavorCommand(flavor) ?? flavor} executable not found; install it or set ${flavor.toUpperCase()}_COMMAND`
-            : "ACP command is not configured",
-      };
-    }
+      return commandAvailability(provider, env.PI_COMMAND ?? "pi", {
+        env: piAvailabilityEnvironment(env),
+      });
+    case "cursor":
+      return commandAvailability(provider, "cursor-agent");
+    case "copilot":
+      return commandAvailability(provider, "copilot");
   }
 }
 
-/** Resolves a provider's executable exactly as its driver will, without starting it. */
-export function localAgentProviderAvailability(
-  providerInstanceId: LocalAgentProviderInstanceId,
+export function assertLocalAgentProviderAvailable(
+  provider: LocalAgentProvider,
   env: NodeJS.ProcessEnv = process.env,
-  config?: SubagentsConfig,
-): LocalAgentProviderAvailability {
-  const provider = config ? subagentProviderConfig(config, providerInstanceId) : undefined;
+): void {
+  const availability = checkLocalAgentProviderAvailability(provider, env);
+  if (availability.available) return;
+  throw new Error(
+    `${provider} provider is not available: ${availability.reason ?? "provider preflight failed"}`,
+  );
+}
 
-  const driver = provider?.driver
-    ?? defaultDriverForProviderId(providerInstanceId);
-
-  if (!driver) return { name: providerInstanceId, available: false, reason: "provider is not configured" };
-
-  return checkLocalAgentProviderAvailability(providerInstanceId, driver, env, config);
+export function formatLocalAgentProviderAvailabilitySummary(
+  providers: LocalAgentProviderAvailability[],
+): string {
+  const available = providers
+    .filter((provider) => provider.available)
+    .map((provider) => provider.name);
+  const unavailable = providers
+    .filter((provider) => !provider.available)
+    .map((provider) => `${provider.name} (${provider.reason ?? "unavailable"})`);
+  return [
+    available.length > 0 ? `available: ${available.join(", ")}` : undefined,
+    unavailable.length > 0 ? `unavailable: ${unavailable.join(", ")}` : undefined,
+  ].filter(Boolean).join("; ");
 }
 
 function packageAvailability(
-  providerInstanceId: LocalAgentProviderInstanceId,
+  provider: LocalAgentProvider,
   packageName: string,
 ): LocalAgentProviderAvailability {
   try {
     import.meta.resolve(packageName);
-
-    return { name: providerInstanceId, available: true };
+    return { name: provider, available: true };
   } catch {
     return {
-      name: providerInstanceId,
+      name: provider,
       available: false,
       reason: `${packageName} package not found`,
     };
   }
 }
 
-function codexAvailability(
-  providerInstanceId: LocalAgentProviderInstanceId,
-  env: NodeJS.ProcessEnv,
+function commandAvailability(
+  provider: LocalAgentProvider,
+  command: string,
+  options: { env?: NodeJS.ProcessEnv } = {},
 ): LocalAgentProviderAvailability {
-  const availability = commandAvailability(providerInstanceId, env.CODEX_COMMAND ?? "codex", env);
+  const executable = resolveCommand(command, options.env);
+  if (!executable) {
+    return {
+      name: provider,
+      available: false,
+      reason: `${command} executable not found`,
+    };
+  }
 
-  return availability.available
-    ? {
-        ...availability,
-        note: "available",
-      }
-    : availability;
+  return { name: provider, available: true };
 }
 
-function commandAvailability(
-  providerInstanceId: LocalAgentProviderInstanceId,
-  command: string,
-  env: NodeJS.ProcessEnv,
-): LocalAgentProviderAvailability {
-  if (resolveExecutableCommand(command, env)) return { name: providerInstanceId, available: true };
+function resolveCommand(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const commandHasPath = command.includes("/") || command.includes("\\");
+  if (commandHasPath) return executableExists(command, env) ? command : undefined;
 
+  for (const candidate of candidateCommandPaths(command, env)) {
+    if (executableExists(candidate, env)) return candidate;
+  }
+  return undefined;
+}
+
+function candidateCommandPaths(command: string, env: NodeJS.ProcessEnv): string[] {
+  const path = env.PATH;
+  if (!path) return [];
+  const extensions = process.platform === "win32"
+    ? (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+      .split(";")
+      .filter(Boolean)
+    : [""];
+  const candidates: string[] = [];
+  for (const directory of path.split(delimiter)) {
+    if (!directory) continue;
+    for (const extension of extensions) {
+      candidates.push(resolve(directory, `${command}${extension}`));
+    }
+  }
+  return candidates;
+}
+
+function executableExists(command: string, env: NodeJS.ProcessEnv): boolean {
+  const result = spawnSync(command, ["--version"], {
+    encoding: "utf8",
+    env,
+    windowsHide: true,
+    timeout: 5_000,
+  });
+  const code = typeof result.error === "object" && result.error && "code" in result.error
+    ? result.error.code
+    : undefined;
+  return code !== "ENOENT";
+}
+
+function piAvailabilityEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (env.PI_COMMAND) return env;
+  const path = env.PATH;
+  if (!path) return env;
   return {
-    name: providerInstanceId,
-    available: false,
-    reason: `${command} executable not found`,
+    ...env,
+    PATH: removeDevspaceNodeModulesBinFromPath(path),
   };
 }

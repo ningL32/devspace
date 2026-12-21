@@ -17,7 +17,7 @@ import path from "node:path";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { writeFileTool, editFileTool } from "./pi-tools.js";
 import type { WorkspaceRegistry } from "./workspaces.js";
-import type { ProcessSessionManager } from "./process-sessions.js";
+import type { ServerConfig } from "./config.js";
 const WATCHER_TOOL_META = {
   _meta: {
     ui: {
@@ -255,9 +255,8 @@ export function registerWatcherTools(
   target: WatcherTarget,
   cfg: WatcherConfig,
   workspaces: WorkspaceRegistry,
-  processSessions: ProcessSessionManager,
+  config: ServerConfig,
 ): void {
-  console.log(`[watcher] registerWatcherTools called, registering ${cfg.repos.length} repo(s)`);
   const ledger = new WatcherLedger(cfg.dbPath);
   const defaultRepo = cfg.repos[0];
   const repoField = z
@@ -496,18 +495,18 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
         description:
           "Create or completely overwrite a file in a workspace. For targeted changes to existing files prefer edit.",
         inputSchema: {
-          workspace_id: z.string().describe("Workspace ID from open_workspace."),
+          workspaceId: z.string().describe("Workspace ID from open_workspace."),
           path: z.string().describe("File path relative to the workspace root."),
           content: z.string().describe("Complete new file content."),
         },
         annotations: { readOnlyHint: false },
       },
-      async ({ workspace_id: workspaceId, path, content }: { workspace_id: string; path: string; content: string }) => {
-        const workspace = await workspaces.getWorkspace(workspaceId);
+      async ({ workspaceId, path, content }: { workspaceId: string; path: string; content: string }) => {
+        const workspace = workspaces.getWorkspace(workspaceId);
         workspaces.resolvePath(workspace, path);
         const response = await writeFileTool(
           { path, content },
-          { cwd: workspace.root },
+          { cwd: workspace.root, root: workspace.root },
         );
         if (response.isError) {
           const msg = response.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
@@ -526,7 +525,7 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
         description:
           "Targeted edits in a workspace file: exact-text replacements. Each edit replaces oldText (must match uniquely) with newText.",
         inputSchema: {
-          workspace_id: z.string().describe("Workspace ID from open_workspace."),
+          workspaceId: z.string().describe("Workspace ID from open_workspace."),
           path: z.string().describe("File path relative to the workspace root."),
           edits: z
             .array(
@@ -539,12 +538,12 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
         },
         annotations: { readOnlyHint: false },
       },
-      async ({ workspace_id: workspaceId, path, edits }: { workspace_id: string; path: string; edits: Array<{ oldText: string; newText: string }> }) => {
-        const workspace = await workspaces.getWorkspace(workspaceId);
+      async ({ workspaceId, path, edits }: { workspaceId: string; path: string; edits: Array<{ oldText: string; newText: string }> }) => {
+        const workspace = workspaces.getWorkspace(workspaceId);
         workspaces.resolvePath(workspace, path);
         const response = await editFileTool(
           { path, edits },
-          { cwd: workspace.root },
+          { cwd: workspace.root, root: workspace.root },
         );
         if (response.isError) {
           const msg = response.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
@@ -556,42 +555,6 @@ url: ${cfg.giteaBase}/${repoName}/pulls/${pr.number}`);
   } catch (error) {
     console.log(`[watcher] compat write/edit registration skipped: ${error instanceof Error ? error.message : String(error)}`);
   }
-
-  // Compatibility alias: some MCP clients/models call the shell tool "bash".
-  registerAppTool(
-    target,
-    "bash",
-    {
-      ...WATCHER_TOOL_META,
-      title: "Run bash command (alias of exec_command)",
-      description:
-        "Alias of exec_command. Run a shell command in a workspace. Input identical to exec_command (workspaceId + cmd); prefer exec_command in tool listings.",
-      inputSchema: {
-        workspaceId: z.string().describe("Workspace ID from open_workspace."),
-        cmd: z.string().min(1).describe("Shell command to execute."),
-        workingDirectory: z.string().optional().describe("Working directory relative to the workspace root."),
-      },
-      annotations: { readOnlyHint: false },
-    },
-    async ({ workspaceId, cmd, workingDirectory }: { workspaceId: string; cmd: string; workingDirectory?: string }) => {
-      const workspace = await workspaces.getWorkspace(workspaceId);
-      const cwd = await workspaces.resolveWorkingDirectory(workspace, workingDirectory);
-      const snapshot = await processSessions.start({
-        workspaceId,
-        command: cmd,
-        cwd,
-        workspaceRoot: workspace.root,
-        yieldTimeMs: 10_000,
-      });
-      const structured = {
-        ...snapshot,
-      };
-      return {
-        content: [{ type: "text", text: JSON.stringify(structured) }],
-        structuredContent: structured,
-      };
-    },
-  );
 }
 
 let pollerStarted = false;
