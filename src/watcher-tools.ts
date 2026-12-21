@@ -330,6 +330,68 @@ export function registerWatcherTools(target: WatcherTarget, cfg: WatcherConfig):
 
   registerAppTool(
     target,
+    "get_pr_comments",
+    {
+      ...WATCHER_TOOL_META,
+      title: "Get pull request comments",
+      description:
+        "Read the discussion thread of a pull request from the Gitea API: regular comments (the PR conversation) and formal reviews (approve/request-changes verdicts). Use list_pull_requests first to find PR numbers.",
+      inputSchema: {
+        repo: repoField,
+        index: z.number().int().positive().describe("PR number."),
+        include_reviews: z.boolean().optional().describe("Include formal reviews alongside comments. Defaults to true."),
+        limit: z.number().int().positive().max(200).optional().describe("Max items per source. Defaults to 50."),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ repo, index, include_reviews, limit }: { repo?: string; index: number; include_processed?: boolean; include_reviews?: boolean; limit?: number }) => {
+      const repoName = repo ?? defaultRepo;
+      if (!repoName) return textResult("No repo given and no DEVSPACE_WATCH_REPOS default configured.");
+      const lim = limit ?? 50;
+      const comments = await giteaJson<unknown[]>(cfg.giteaBase, `/repos/${repoName}/issues/${index}/comments?limit=${lim}`);
+      let reviews: unknown[] = [];
+      if (include_reviews !== false) {
+        reviews = await giteaJson<unknown[]>(cfg.giteaBase, `/repos/${repoName}/pulls/${index}/reviews?limit=${lim}`);
+      }
+      type Item = { at: string; kind: string; who: string; state: string; body: string };
+      const items: Item[] = [];
+      for (const raw of comments ?? []) {
+        const c = (raw ?? {}) as Record<string, unknown>;
+        const u = (c.user ?? {}) as Record<string, unknown>;
+        items.push({
+          at: String(c.created_at ?? ""),
+          kind: "comment",
+          who: String(u.login ?? "?"),
+          state: "",
+          body: String(c.body ?? ""),
+        });
+      }
+      for (const raw of reviews ?? []) {
+        const r = (raw ?? {}) as Record<string, unknown>;
+        const u = (r.user ?? {}) as Record<string, unknown>;
+        items.push({
+          at: String(r.submitted_at ?? r.created_at ?? ""),
+          kind: "review",
+          who: String(u.login ?? "?"),
+          state: String(r.state ?? ""),
+          body: String(r.body ?? ""),
+        });
+      }
+      items.sort((a, b) => a.at.localeCompare(b.at));
+      if (items.length === 0) return textResult(`PR#${index} has no comments or reviews.`);
+      const cap = 600;
+      const lines = items.map((it) => {
+        const body = it.body.length > cap ? `${it.body.slice(0, cap)}...[truncated]` : it.body;
+        const stateTag = it.state ? ` [${it.state}]` : "";
+        return `[${it.at}] ${it.kind}${stateTag} @${it.who}:
+${body}`;
+      });
+      return textResult(`${items.length} item(s):\n\n${lines.join("\n\n")}`);
+    },
+  );
+
+  registerAppTool(
+    target,
     "create_pr",
     {
       ...WATCHER_TOOL_META,
