@@ -72,6 +72,11 @@ export interface RecordWorkspaceToolCall {
   durationMs: number;
 }
 
+/** A tool call joined with its turn sequence, used by workspace-level listings. */
+export interface WorkspaceRecentToolCall extends WorkspaceToolCall {
+  turnSequence: number;
+}
+
 /**
  * SQLite persistence for workspace turns and the tool calls made in them.
  * A workspace has at most one open turn; a review checkpoint closes it.
@@ -224,6 +229,39 @@ export class WorkspaceActivityStore {
       .orderBy(asc(workspaceTurnToolCalls.startedAt), asc(workspaceTurnToolCalls.id))
       .all()
       .map(rowToToolCall);
+  }
+
+  /** Returns each workspace's most recently recorded tool call. */
+  latestToolCalls(): Map<string, WorkspaceToolCall> {
+    const latest = this.database.db
+      .select({
+        workspaceId: workspaceTurns.workspaceSessionId,
+        callId: max(workspaceTurnToolCalls.id).as("call_id"),
+      })
+      .from(workspaceTurnToolCalls)
+      .innerJoin(workspaceTurns, eq(workspaceTurns.id, workspaceTurnToolCalls.turnId))
+      .groupBy(workspaceTurns.workspaceSessionId)
+      .as("latest");
+
+    return new Map(this.database.db
+      .select({ workspaceId: latest.workspaceId, call: workspaceTurnToolCalls })
+      .from(latest)
+      .innerJoin(workspaceTurnToolCalls, eq(workspaceTurnToolCalls.id, latest.callId))
+      .all()
+      .map((row) => [row.workspaceId, rowToToolCall(row.call)]));
+  }
+
+  /** Lists the workspace's latest tool calls across turns, newest first. */
+  listRecentToolCalls(workspaceId: string, limit: number): WorkspaceRecentToolCall[] {
+    return this.database.db
+      .select({ call: workspaceTurnToolCalls, sequence: workspaceTurns.sequence })
+      .from(workspaceTurnToolCalls)
+      .innerJoin(workspaceTurns, eq(workspaceTurns.id, workspaceTurnToolCalls.turnId))
+      .where(eq(workspaceTurns.workspaceSessionId, workspaceId))
+      .orderBy(desc(workspaceTurnToolCalls.startedAt), desc(workspaceTurnToolCalls.id))
+      .limit(limit)
+      .all()
+      .map((row) => ({ ...rowToToolCall(row.call), turnSequence: row.sequence }));
   }
 
   close(): void {

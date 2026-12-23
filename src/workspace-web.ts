@@ -9,6 +9,7 @@ import type { ServerConfig } from "./config.js";
 import {
   getActivityWorkspace,
   listActivityWorkspaces,
+  listRecentWorkspaceToolCalls,
   listTurnToolCalls,
   listWorkspaceTurns,
   readTurnDiff,
@@ -32,6 +33,9 @@ const SESSION_COOKIE = "devspace_web_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_LOGINS = 10;
+
+/** Size of the workspace page's cross-turn recent-activity timeline. */
+const RECENT_TOOL_CALL_LIMIT = 20;
 
 export function workspaceWebUrl(config: Pick<ServerConfig, "publicBaseUrl">): string {
   return `${config.publicBaseUrl.replace(/\/+$/, "")}${WORKSPACE_WEB_PATH}/`;
@@ -152,6 +156,7 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
       workspace,
       context: await workspaces.describeWorkspace(workspace),
       turns: listWorkspaceTurns(activity, workspaceId),
+      recentToolCalls: listRecentWorkspaceToolCalls(activity, workspaceId, RECENT_TOOL_CALL_LIMIT),
     });
   }));
 

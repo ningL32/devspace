@@ -3,7 +3,13 @@ import { isObjectValue, isJsonString, optionalFields } from "../../json-value.js
 import type { WireInput, JsonObject } from "../../json-value.js";
 import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import type { ActivityWorkspace, TurnDiff, WorkspaceToolCall, WorkspaceTurn } from "../../workspace-activity.js";
+import type {
+  ActivityWorkspace,
+  TurnDiff,
+  WorkspaceRecentToolCall,
+  WorkspaceToolCall,
+  WorkspaceTurn,
+} from "../../workspace-activity.js";
 import type { WorkspaceDescription } from "../../workspaces.js";
 import { parseReviewFiles, ReviewDiffFile, type ReviewThemeType } from "../review-diff.js";
 import { buildDiffTree, type DiffTreeNode } from "./diff-tree.js";
@@ -20,6 +26,7 @@ interface WorkspaceResponse {
   workspace: ActivityWorkspace;
   context: WorkspaceDescription;
   turns: WorkspaceTurn[];
+  recentToolCalls: WorkspaceRecentToolCall[];
 }
 
 interface TurnResponse {
@@ -218,6 +225,14 @@ function WorkspacesPage() {
                 <span className="workspace-row-main">
                   <span className="workspace-name">{basename(workspace.root)}</span>
                   <span className="workspace-root mono">{workspace.root}</span>
+                  {workspace.lastToolCall ? (
+                    <span className={`workspace-recent mono${workspace.lastToolCall.isError ? " failed" : ""}`}>
+                      <span className="workspace-recent-tool">{workspace.lastToolCall.toolName}</span>
+                      {" "}
+                      {argumentSummary(workspace.lastToolCall.arguments)}
+                      <span className="muted"> · {relativeTime(workspace.lastToolCall.startedAt)}</span>
+                    </span>
+                  ) : null}
                 </span>
                 <span className="workspace-row-meta">
                   <Badge>{workspace.mode}</Badge>
@@ -242,13 +257,16 @@ function WorkspacePage({ workspaceId, turn, theme }: { workspaceId: string; turn
 
   if (state.status !== "ready") return <LoadState state={state} />;
 
-  const { workspace, context, turns } = state.data;
+  const { workspace, context, turns, recentToolCalls } = state.data;
   const latest = turns[0];
   const selected = turn === undefined ? latest : turns.find((entry) => entry.sequence === turn);
 
   return (
     <>
       <WorkspaceHeader workspace={workspace} context={context} />
+      {recentToolCalls.length > 0 ? (
+        <RecentActivitySection workspaceId={workspaceId} calls={recentToolCalls} />
+      ) : null}
       {turns.length === 0 ? (
         <p className="muted">No tool calls recorded for this workspace yet.</p>
       ) : (
@@ -354,6 +372,51 @@ function Detail({ label, children }: { label: string; children: ReactNode }) {
       <dd>{children}</dd>
     </div>
   );
+}
+
+/** Cross-turn feed of the workspace's latest tool calls, newest turn first. */
+function RecentActivitySection({ workspaceId, calls }: { workspaceId: string; calls: WorkspaceRecentToolCall[] }) {
+  const groups = useMemo(() => groupCallsByTurn(calls), [calls]);
+
+  return (
+    <section className="turn-section">
+      <h3 className="section-title">
+        Recent activity
+        <span className="section-summary">{calls.length} calls</span>
+      </h3>
+      {groups.map((group) => (
+        <div key={group.turnSequence} className="timeline-group">
+          <h4 className="timeline-turn">
+            <Link href={workspacePath(workspaceId, group.turnSequence)} className="timeline-turn-link">
+              Turn {group.turnSequence}
+            </Link>
+            <span className="muted">{relativeTime(group.lastActiveAt)}</span>
+          </h4>
+          <ol className="panel tool-calls">
+            {[...group.calls].reverse().map((call) => <ToolCallRow key={call.id} call={call} />)}
+          </ol>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/** Groups newest-first calls into consecutive turns, preserving feed order. */
+function groupCallsByTurn(calls: WorkspaceRecentToolCall[]): Array<{
+  turnSequence: number;
+  lastActiveAt: string;
+  calls: WorkspaceRecentToolCall[];
+}> {
+  const groups: Array<{ turnSequence: number; lastActiveAt: string; calls: WorkspaceRecentToolCall[] }> = [];
+
+  for (const call of calls) {
+    const last = groups[groups.length - 1];
+
+    if (last?.turnSequence === call.turnSequence) last.calls.push(call);
+    else groups.push({ turnSequence: call.turnSequence, lastActiveAt: call.startedAt, calls: [call] });
+  }
+
+  return groups;
 }
 
 function TurnView({ workspaceId, turn, latest, theme }: {
@@ -526,6 +589,7 @@ function ToolCallRow({ call }: { call: WorkspaceToolCall }) {
           </span>
           {summary ? <span className={`tool-call-summary${call.isError ? " danger" : ""}`}>{summary}</span> : null}
         </span>
+        <span className="tool-call-time mono" title={formatTime(call.startedAt)}>{formatClock(call.startedAt)}</span>
         <span className="tool-call-duration mono">{formatDuration(call.durationMs)}</span>
         <span className="chevron" aria-hidden="true">{expanded ? "−" : "+"}</span>
       </button>
@@ -634,6 +698,11 @@ function plural(count: number, noun: string): string {
 
 function formatDuration(ms: number): string {
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
+}
+
+/** Compact wall-clock time for timeline rows; the full date lives in the tooltip. */
+function formatClock(iso: string): string {
+  return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function formatTime(iso: string): string {

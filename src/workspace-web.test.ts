@@ -9,9 +9,30 @@ import test, { type TestContext } from "node:test";
 import { loadConfig } from "./config.js";
 import { createServer } from "./server.js";
 import { writeTestDevspaceConfig } from "./test-support/config.js";
+import { WorkspaceActivityStore } from "./workspace-activity-store.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
 
 const OWNER_TOKEN = "test-owner-token-that-is-long-enough";
+
+interface RecentToolCallSummary {
+  toolName: string;
+  arguments: unknown;
+  isError: boolean;
+  startedAt: string;
+  durationMs: number;
+}
+
+interface WorkspaceListResponse {
+  workspaces: Array<{ turns: number; lastToolCall?: RecentToolCallSummary }>;
+}
+
+interface RecentWorkspaceToolCall {
+  toolName: string;
+  turnSequence: number;
+  isError: boolean;
+  result?: unknown;
+  error?: unknown;
+}
 
 test("workspace pages require an owner session", async (t) => {
   const { baseUrl, root } = await startServer(t);
@@ -79,7 +100,89 @@ test("workspace pages reject hosts outside the allowed hosts", async (t) => {
   assert.equal(response.statusCode, 403);
 });
 
-async function startServer(t: TestContext): Promise<{ baseUrl: string; root: string }> {
+test("workspace pages expose recent tool activity", async (t) => {
+  const { baseUrl } = await startServer(t, (stateDir) => {
+    const activity = new WorkspaceActivityStore(stateDir);
+    const first = activity.openTurn("ws_web", new Date("2026-01-01T00:00:00Z"));
+    activity.recordToolCall({
+      turnId: first.id,
+      origin: "model",
+      toolName: "exec_command",
+      argumentsJson: JSON.stringify({ workspace_id: "ws_web", cmd: "pnpm test" }),
+      resultJson: JSON.stringify({ text: "all green" }),
+      isError: false,
+      startedAt: "2026-01-01T00:01:00Z",
+      completedAt: "2026-01-01T00:01:02Z",
+      durationMs: 2000,
+    });
+    activity.closeTurn("ws_web", "review/one", new Date("2026-01-01T00:05:00Z"));
+    const second = activity.openTurn("ws_web", new Date("2026-01-01T00:06:00Z"));
+    activity.recordToolCall({
+      turnId: second.id,
+      origin: "model",
+      toolName: "read",
+      argumentsJson: JSON.stringify({ workspace_id: "ws_web", path: "README.md" }),
+      resultJson: JSON.stringify({ text: "hello" }),
+      isError: false,
+      startedAt: "2026-01-01T00:07:00Z",
+      completedAt: "2026-01-01T00:07:00Z",
+      durationMs: 10,
+    });
+    activity.recordToolCall({
+      turnId: second.id,
+      origin: "model",
+      toolName: "exec_command",
+      argumentsJson: JSON.stringify({ workspace_id: "ws_web", cmd: "pnpm lint" }),
+      errorJson: JSON.stringify({ name: "Error", message: "2 problems" }),
+      isError: true,
+      startedAt: "2026-01-01T00:08:00Z",
+      completedAt: "2026-01-01T00:08:01Z",
+      durationMs: 1000,
+    });
+    activity.close();
+  });
+
+  const session = await loginSession(baseUrl);
+
+  const listed = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: session } });
+  assert.equal(listed.status, 200);
+  // SAFETY: The surrounding checks or construction already match this type.
+  const list = await listed.json() as WorkspaceListResponse;
+  assert.equal(list.workspaces.length, 1);
+  assert.equal(list.workspaces[0]?.turns, 2);
+  assert.deepEqual(list.workspaces[0]?.lastToolCall, {
+    toolName: "exec_command",
+    arguments: { workspace_id: "ws_web", cmd: "pnpm lint" },
+    isError: true,
+    startedAt: "2026-01-01T00:08:00Z",
+    durationMs: 1000,
+  });
+
+  const detailed = await fetch(`${baseUrl}/web/api/workspaces/ws_web`, { headers: { Cookie: session } });
+  assert.equal(detailed.status, 200);
+  // SAFETY: The surrounding checks or construction already match this type.
+  const detail = await detailed.json() as { recentToolCalls: RecentWorkspaceToolCall[] };
+  assert.deepEqual(detail.recentToolCalls.map((call) => [call.toolName, call.turnSequence]), [
+    ["exec_command", 2],
+    ["read", 2],
+    ["exec_command", 1],
+  ]);
+  assert.equal(detail.recentToolCalls[0]?.isError, true);
+  assert.deepEqual(detail.recentToolCalls[0]?.error, { name: "Error", message: "2 problems" });
+  assert.deepEqual(detail.recentToolCalls[1]?.result, { text: "hello" });
+  assert.deepEqual(detail.recentToolCalls[2]?.result, { text: "all green" });
+  assert.equal(detail.recentToolCalls[2]?.error, undefined);
+  // List summaries stay compact even when the recorded call has payloads.
+  const lastToolCall = list.workspaces[0]?.lastToolCall;
+  assert.ok(lastToolCall);
+  assert.ok(!("result" in lastToolCall));
+  assert.ok(!("error" in lastToolCall));
+});
+
+async function startServer(
+  t: TestContext,
+  seedActivity?: (stateDir: string) => void,
+): Promise<{ baseUrl: string; root: string }> {
   const root = await mkdtemp(join(tmpdir(), "devspace-web-test-"));
   const stateDir = join(root, "state");
 
@@ -92,6 +195,7 @@ async function startServer(t: TestContext): Promise<{ baseUrl: string; root: str
   const workspaces = new SqliteWorkspaceStore(stateDir);
   workspaces.createSession({ id: "ws_web", root });
   workspaces.close();
+  seedActivity?.(stateDir);
 
   const running = createServer(config);
   const listener = running.app.listen(0, "127.0.0.1");
@@ -120,4 +224,12 @@ function login(
     body: new URLSearchParams({ owner_token: ownerToken, next }),
     redirect: "manual",
   });
+}
+
+async function loginSession(baseUrl: string): Promise<string> {
+  const accepted = await login(baseUrl, OWNER_TOKEN, { Origin: baseUrl, "Sec-Fetch-Site": "same-origin" });
+
+  assert.equal(accepted.status, 303);
+
+  return (accepted.headers.get("set-cookie") ?? "").split(";")[0]!;
 }

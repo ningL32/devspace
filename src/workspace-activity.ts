@@ -3,6 +3,7 @@ import { readReviewRef, type ReviewChangesResult } from "./review-checkpoints.js
 import type {
   ActivityWorkspaceRecord,
   WorkspaceActivityStore,
+  WorkspaceRecentToolCall,
   WorkspaceToolCall,
   WorkspaceTurn,
 } from "./workspace-activity-store.js";
@@ -11,11 +12,22 @@ import type {
 // checkpoints: turn N holds the tool calls made after checkpoint N-1 and the
 // diff from checkpoint N-1 to checkpoint N.
 
-export type { WorkspaceToolCall, WorkspaceTurn } from "./workspace-activity-store.js";
+export type { WorkspaceRecentToolCall, WorkspaceToolCall, WorkspaceTurn } from "./workspace-activity-store.js";
+
+/** Compact recent-call line for workspace lists; omits result and error payloads. */
+export interface WorkspaceToolCallSummary {
+  toolName: string;
+  arguments: unknown;
+  isError: boolean;
+  startedAt: string;
+  durationMs: number;
+}
 
 export interface ActivityWorkspace extends ActivityWorkspaceRecord {
   /** Current branch of the workspace root; absent when detached or unreadable. */
   branch?: string;
+  /** The workspace's most recently recorded tool call; absent before any calls. */
+  lastToolCall?: WorkspaceToolCallSummary;
 }
 
 export type TurnDiff =
@@ -26,7 +38,25 @@ export type TurnDiff =
 export async function listActivityWorkspaces(
   store: WorkspaceActivityStore,
 ): Promise<ActivityWorkspace[]> {
-  return Promise.all(store.listWorkspaces().map(withBranch));
+  const latestCalls = store.latestToolCalls();
+
+  return Promise.all(store.listWorkspaces().map(async (record) => {
+    const workspace = await withBranch(record);
+    const lastToolCall = latestCalls.get(record.workspaceId);
+
+    return lastToolCall
+      ? { ...workspace, lastToolCall: toolCallSummary(lastToolCall) }
+      : workspace;
+  }));
+}
+
+/** Lists the workspace's latest tool calls across turns, newest first. */
+export function listRecentWorkspaceToolCalls(
+  store: WorkspaceActivityStore,
+  workspaceId: string,
+  limit: number,
+): WorkspaceRecentToolCall[] {
+  return store.listRecentToolCalls(workspaceId, limit);
 }
 
 export async function getActivityWorkspace(
@@ -92,4 +122,14 @@ async function withBranch(workspace: ActivityWorkspaceRecord): Promise<ActivityW
   } catch {
     return workspace;
   }
+}
+
+function toolCallSummary(call: WorkspaceToolCall): WorkspaceToolCallSummary {
+  return {
+    toolName: call.toolName,
+    arguments: call.arguments,
+    isError: call.isError,
+    startedAt: call.startedAt,
+    durationMs: call.durationMs,
+  };
 }
