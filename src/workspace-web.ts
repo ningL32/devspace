@@ -1,11 +1,12 @@
-import { isJsonString } from "./json-value.js";
-import type { WireInput } from "./json-value.js";
+import { isJsonString, isObjectValue } from "./json-value.js";
+import type { JsonObject, WireInput } from "./json-value.js";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import type { NextFunction, Request, Response, Router } from "express";
 import type { ServerConfig } from "./config.js";
+import { AccessDeniedError } from "./roots.js";
 import {
   getActivityWorkspace,
   listActivityWorkspaces,
@@ -15,17 +16,19 @@ import {
   readTurnDiff,
 } from "./workspace-activity.js";
 import type { WorkspaceActivityStore } from "./workspace-activity-store.js";
+import type { WorkspaceMode } from "./workspace-store.js";
 import type { WorkspaceRegistry } from "./workspaces.js";
 
 /**
- * Read-only workspace observability pages: workspaces, their turns, and each
- * turn's diff and tool calls.
+ * Workspace observability pages: workspaces, their turns, and each turn's
+ * diff and tool calls. Owners can also open a new workspace from the panel.
  *
  * The pages expose local code, so every page and API route requires a browser
  * session created by entering the owner token. The session lives in an
  * HttpOnly, SameSite=Strict cookie scoped to this path, so other sites can
- * neither read it nor send it; state-changing forms (login, logout) also
- * require a same-origin request. No CORS headers are ever sent.
+ * neither read it nor send it; state-changing requests (login, logout,
+ * opening a workspace) also require a same-origin request. No CORS headers
+ * are ever sent.
  */
 export const WORKSPACE_WEB_PATH = "/web";
 
@@ -141,6 +144,51 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
   router.get("/api/workspaces", asyncRoute(async (_req, res) => {
     res.json({ workspaces: await listActivityWorkspaces(activity) });
   }));
+
+  router.post(
+    "/api/workspaces",
+    express.json({ limit: "8kb" }),
+    asyncRoute(async (req, res) => {
+      if (!isSameOriginRequest(req, config)) {
+        res.status(403).json({ error: "Cross-origin workspace creation is not allowed." });
+
+        return;
+      }
+
+      const input = parseOpenWorkspaceInput(req.body);
+
+      if ("error" in input) {
+        res.status(400).json({ error: input.error });
+
+        return;
+      }
+
+      try {
+        const context = await workspaces.openWorkspace(input);
+
+        res.status(201).json({
+          workspace: {
+            workspaceId: context.workspace.id,
+            root: context.workspace.root,
+            mode: context.workspace.mode,
+            sourceRoot: context.workspace.sourceRoot,
+            worktree: context.workspace.worktree,
+          },
+          agentsFiles: context.agentsFiles.map((file) => file.path),
+          availableAgentsFiles: context.availableAgentsFiles.map((file) => file.path),
+          workspaceReused: context.workspaceReused,
+        });
+      } catch (error) {
+        if (error instanceof AccessDeniedError) {
+          res.status(403).json({ error: error.message });
+
+          return;
+        }
+
+        throw error;
+      }
+    }),
+  );
 
   router.get("/api/workspaces/:workspaceId", asyncRoute(async (req, res) => {
     const workspaceId = String(req.params.workspaceId);
@@ -295,6 +343,27 @@ function safeNextPath(value: WireInput): string {
   }
 
   return value.startsWith(`${WORKSPACE_WEB_PATH}/login`) ? fallback : value;
+}
+
+/**
+ * Normalizes the add-workspace form body: a non-empty path plus an optional
+ * checkout/worktree mode that defaults to checkout.
+ */
+function parseOpenWorkspaceInput(body: WireInput): { path: string; mode?: WorkspaceMode } | { error: string } {
+  // SAFETY: isObjectValue already checked that this is a non-null JSON object.
+  const record = isObjectValue(body) && body !== null ? (body as JsonObject) : {};
+  const path = isJsonString(record.path) ? record.path.trim() : "";
+
+  if (path.length === 0) return { error: "Provide the workspace path." };
+
+  const mode = record.mode;
+
+  if (mode !== undefined && mode !== "checkout" && mode !== "worktree") {
+    return { error: "Mode must be checkout or worktree." };
+  }
+
+  // SAFETY: The check above already narrowed this to the two allowed modes.
+  return { path, mode: isJsonString(mode) ? mode as WorkspaceMode : undefined };
 }
 
 function setSecurityHeaders(res: Response): void {

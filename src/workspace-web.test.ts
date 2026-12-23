@@ -2,7 +2,7 @@ import { isJsonString } from "./json-value.js";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request, type IncomingMessage } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -32,6 +32,12 @@ interface RecentWorkspaceToolCall {
   isError: boolean;
   result?: unknown;
   error?: unknown;
+}
+
+/** Body the panel sends to open a workspace; fields arrive as strings. */
+interface CreateWorkspaceBody {
+  path?: string;
+  mode?: string;
 }
 
 test("workspace pages require an owner session", async (t) => {
@@ -177,6 +183,76 @@ test("workspace pages expose recent tool activity", async (t) => {
   assert.ok(lastToolCall);
   assert.ok(!("result" in lastToolCall));
   assert.ok(!("error" in lastToolCall));
+});
+
+test("the panel can open a workspace and reports disallowed paths", async (t) => {
+  const { baseUrl, root } = await startServer(t);
+  const outside = await mkdtemp(join(tmpdir(), "devspace-web-outside-"));
+  t.after(async () => {
+    await rm(outside, { recursive: true, force: true });
+  });
+  const target = join(root, "fresh-project");
+  await mkdir(target);
+
+  const post = (body: CreateWorkspaceBody, headers: Record<string, string>) => fetch(`${baseUrl}/web/api/workspaces`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+
+  const unauthenticated = await post({ path: target }, { Origin: baseUrl, "Sec-Fetch-Site": "same-origin" });
+  assert.equal(unauthenticated.status, 401);
+
+  const session = await loginSession(baseUrl);
+  const sameOrigin = { Cookie: session, Origin: baseUrl, "Sec-Fetch-Site": "same-origin" };
+
+  const crossSite = await post(
+    { path: target },
+    { Cookie: session, Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+  );
+
+  assert.equal(crossSite.status, 403);
+
+  const missingPath = await post({ mode: "checkout" }, sameOrigin);
+  assert.equal(missingPath.status, 400);
+  const blankPath = await post({ path: "   " }, sameOrigin);
+  assert.equal(blankPath.status, 400);
+  const unknownMode = await post({ path: target, mode: "clone" }, sameOrigin);
+  assert.equal(unknownMode.status, 400);
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.equal(((await unknownMode.json()) as { error: string }).error, "Mode must be checkout or worktree.");
+
+  const outsideRoot = await post({ path: outside }, sameOrigin);
+  assert.equal(outsideRoot.status, 403);
+  // SAFETY: The surrounding checks or construction already match this type.
+  const denied = await outsideRoot.json() as { error: string };
+  assert.match(denied.error, /^Path is outside allowed roots: /);
+
+  const opened = await post({ path: target }, sameOrigin);
+  assert.equal(opened.status, 201);
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const created = await opened.json() as {
+    workspace: { workspaceId: string; root: string; mode: string };
+    agentsFiles: string[];
+    workspaceReused: boolean;
+  };
+
+  assert.match(created.workspace.workspaceId, /^ws_/);
+  assert.equal(created.workspace.root, target);
+  assert.equal(created.workspace.mode, "checkout");
+  assert.equal(created.workspaceReused, false);
+  // The fresh directory has no instruction file of its own; the list may name
+  // the user's global agents file but never carries file contents.
+  assert.ok(created.agentsFiles.every((file) => !file.startsWith(target)));
+
+  const listed = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: session } });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const list = await listed.json() as { workspaces: Array<{ workspaceId: string; root: string }> };
+  assert.deepEqual(
+    list.workspaces.map((workspace) => [workspace.workspaceId, workspace.root]).sort(),
+    [["ws_web", root], [created.workspace.workspaceId, target]].sort(),
+  );
 });
 
 async function startServer(

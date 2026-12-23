@@ -1,7 +1,7 @@
 import { unsafeNarrow } from "../../unsafe-narrow.js";
 import { isObjectValue, isJsonString, optionalFields } from "../../json-value.js";
 import type { WireInput, JsonObject } from "../../json-value.js";
-import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type {
   ActivityWorkspace,
@@ -11,6 +11,7 @@ import type {
   WorkspaceTurn,
 } from "../../workspace-activity.js";
 import type { WorkspaceDescription } from "../../workspaces.js";
+import type { WorkspaceMode } from "../../workspace-store.js";
 import { parseReviewFiles, ReviewDiffFile, type ReviewThemeType } from "../review-diff.js";
 import { buildDiffTree, type DiffTreeNode } from "./diff-tree.js";
 import "../review-diff.css";
@@ -206,7 +207,13 @@ function Link({ href, className, children }: { href: string; className?: string;
 }
 
 function WorkspacesPage() {
-  const state = useJson<{ workspaces: ActivityWorkspace[] }>(`${BASE}/api/workspaces`);
+  // Bumping the token changes the list URL, which re-runs useJson's fetch.
+  const [reloadToken, setReloadToken] = useState(0);
+  const [highlightId, setHighlightId] = useState<string>();
+
+  const state = useJson<{ workspaces: ActivityWorkspace[] }>(
+    `${BASE}/api/workspaces${reloadToken > 0 ? `?reload=${reloadToken}` : ""}`,
+  );
 
   if (state.status !== "ready") return <LoadState state={state} />;
 
@@ -215,40 +222,130 @@ function WorkspacesPage() {
   return (
     <section>
       <h1 className="page-title">Workspaces</h1>
+      <AddWorkspaceForm onOpened={(workspaceId) => {
+        setHighlightId(workspaceId);
+        setReloadToken((token) => token + 1);
+      }} />
       {workspaces.length === 0 ? (
-        <p className="muted">No workspaces yet. Open one from your MCP host and its activity appears here.</p>
+        <p className="muted">No workspaces yet. Open one from your MCP host or the form above.</p>
       ) : (
-        <ul className="panel workspace-list">
+        <ul className="workspace-grid">
           {workspaces.map((workspace) => (
             <li key={workspace.workspaceId}>
-              <Link href={workspacePath(workspace.workspaceId)} className="workspace-row">
-                <span className="workspace-row-main">
+              <Link
+                href={workspacePath(workspace.workspaceId)}
+                className={`workspace-card${workspace.workspaceId === highlightId ? " highlighted" : ""}`}
+              >
+                <span className="workspace-card-head">
                   <span className="workspace-name">{basename(workspace.root)}</span>
-                  <span className="workspace-root mono">{workspace.root}</span>
-                  {workspace.lastToolCall ? (
-                    <span className={`workspace-recent mono${workspace.lastToolCall.isError ? " failed" : ""}`}>
-                      <span className="workspace-recent-tool">{workspace.lastToolCall.toolName}</span>
-                      {" "}
-                      {argumentSummary(workspace.lastToolCall.arguments)}
-                      <span className="muted"> · {relativeTime(workspace.lastToolCall.startedAt)}</span>
-                    </span>
-                  ) : null}
+                  <StatusBadge status={workspace.status} />
                 </span>
-                <span className="workspace-row-meta">
+                <span className="workspace-root mono" title={workspace.root}>{workspace.root}</span>
+                <span className="workspace-card-meta">
                   <Badge>{workspace.mode}</Badge>
                   {workspace.branch ? <span className="mono meta-item">{workspace.branch}</span> : null}
-                  <StatusBadge status={workspace.status} />
                   <span className="meta-item">{plural(workspace.turns, "turn")}</span>
                   <span className="meta-item muted">
                     {relativeTime(workspace.lastActivityAt ?? workspace.lastUsedAt)}
                   </span>
                 </span>
+                {workspace.lastToolCall ? (
+                  <span className={`workspace-recent mono${workspace.lastToolCall.isError ? " failed" : ""}`}>
+                    <span className="workspace-recent-tool">{workspace.lastToolCall.toolName}</span>
+                    {" "}
+                    {argumentSummary(workspace.lastToolCall.arguments)}
+                    <span className="muted"> · {relativeTime(workspace.lastToolCall.startedAt)}</span>
+                  </span>
+                ) : null}
               </Link>
             </li>
           ))}
         </ul>
       )}
     </section>
+  );
+}
+
+interface OpenedWorkspace {
+  workspace: { workspaceId: string };
+  workspaceReused: boolean;
+}
+
+function AddWorkspaceForm({ onOpened }: { onOpened(workspaceId: string): void }) {
+  const [path, setPath] = useState("");
+  const [mode, setMode] = useState<WorkspaceMode>("checkout");
+
+  const [status, setStatus] = useState<{ kind: "idle" | "submitting" } | { kind: "error"; message: string }>({
+    kind: "idle",
+  });
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+
+    if (status.kind === "submitting") return;
+    setStatus({ kind: "submitting" });
+
+    fetch(`${BASE}/api/workspaces`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ path: path.trim(), mode }),
+    })
+      .then(async (response) => {
+        if (response.status === 401) {
+          window.location.assign(`${BASE}/login?next=${encodeURIComponent(window.location.pathname)}`);
+
+          return;
+        }
+
+        // SAFETY: The server replies with JSON on both success and error paths.
+        const body = await response.json() as { error?: string } & Partial<OpenedWorkspace>;
+        const workspaceId = body.workspace?.workspaceId;
+
+        if (!response.ok || !workspaceId) {
+          setStatus({ kind: "error", message: body.error ?? `Request failed (${response.status}).` });
+
+          return;
+        }
+
+        setStatus({ kind: "idle" });
+        setPath("");
+        onOpened(workspaceId);
+      })
+      .catch((error: WireInput) => {
+        setStatus({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+      });
+  };
+
+  return (
+    <form className="panel add-workspace" onSubmit={submit}>
+      <label className="add-workspace-field">
+        <span className="visually-hidden">Workspace path</span>
+        <input
+          type="text"
+          value={path}
+          onChange={(event) => setPath(event.target.value)}
+          placeholder="Path to a directory inside an allowed root"
+          autoComplete="off"
+          spellCheck={false}
+          required
+        />
+      </label>
+      <label className="add-workspace-field">
+        <span className="visually-hidden">Mode</span>
+        <select
+          value={mode}
+          // SAFETY: The option values above are the only ones the select offers.
+          onChange={(event) => setMode(event.target.value as WorkspaceMode)}
+        >
+          <option value="checkout">checkout</option>
+          <option value="worktree">worktree</option>
+        </select>
+      </label>
+      <button type="submit" className="primary-button" disabled={status.kind === "submitting"}>
+        {status.kind === "submitting" ? "Opening…" : "Add workspace"}
+      </button>
+      {status.kind === "error" ? <p className="status error add-workspace-error" role="alert">{status.message}</p> : null}
+    </form>
   );
 }
 
